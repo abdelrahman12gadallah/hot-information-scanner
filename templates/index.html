@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#091513">
+  <title>فاحص المناقصات | Hot Information</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=7) }}">
+  <script defer src="{{ url_for('static', filename='app.js', v=7) }}"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="frame topbar">
+      <a class="brand" href="/" aria-label="فاحص المناقصات، الرئيسية">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>فاحص المناقصات</span>
+      </a>
+      <a class="source-code" href="{{ url_for('download_source') }}">تنزيل كود المشروع <span aria-hidden="true">↓</span></a>
+    </div>
+  </header>
+
+  <main class="frame">
+    <section class="intro" aria-labelledby="page-title">
+      <a class="eyebrow" href="{{ category_url }}" target="_blank" rel="noopener noreferrer">
+        <span class="source-dot" aria-hidden="true"></span>
+        <span dir="ltr">Hot Information</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+      <h1 id="page-title">فحص صور <span>المناقصات</span></h1>
+      <p>استخرج كل عملية من صور الإعلانات وانسخها لـ Excel أو نزّل النتائج في ملف <bdi>JSON</bdi>.</p>
+    </section>
+
+    <div class="workspace">
+      <section class="panel setup" aria-labelledby="settings-title">
+        <h2 id="settings-title">إعدادات الفحص</h2>
+        <form id="scan-form">
+          <div class="field provider-field">
+            <label for="provider">مزوّد قراءة الصور</label>
+            <select id="provider" dir="ltr" aria-describedby="provider-model">
+              {% for id, provider in providers.items() %}
+              <option value="{{ id }}" data-key-url="{{ provider.key_url }}" data-placeholder="{{ provider.placeholder }}"
+                      data-structured="{{ 'true' if id in structured_providers else 'false' }}"
+                      data-model="{{ provider.model or 'Document Text Detection' }}"{% if id == default_provider %} selected{% endif %}>{{ provider.label }}</option>
+              {% endfor %}
+            </select>
+            <span class="hint" id="provider-model">الموديل <bdi>{{ structured_model }}</bdi></span>
+          </div>
+          <div class="field provider-field" id="mode-field">
+            <label for="mode">وضع الفحص</label>
+            <select id="mode">
+              <option value="structured" data-model="{{ structured_model }}" selected>استخراج منظّم لقالب الاستيراد</option>
+              <option value="raw">نص حرفي (OCR)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="api-key">مفتاح المزوّد الأساسي</label>
+            <div class="key-input">
+              <input id="api-key" dir="ltr" type="password" required maxlength="512" autocomplete="off" spellcheck="false" placeholder="{{ providers[default_provider].placeholder }}">
+              <button id="show-key" type="button" aria-controls="api-key">إظهار</button>
+            </div>
+            <a id="provider-key-link" class="hint" href="{{ providers[default_provider].key_url }}" target="_blank" rel="noopener noreferrer">إعداد مفتاح المزوّد <span aria-hidden="true">↗</span></a>
+          </div>
+          <details class="fallback-settings" id="fallback-settings">
+            <summary>مزوّدون بدلاء</summary>
+            <fieldset id="fallback-controls">
+              <p class="hint">لو المزوّد الحالي تعطل، الفحص هيجرّب البدائل بالترتيب.</p>
+              <div id="fallback-list"></div>
+              <button class="download" id="add-fallback" data-max="{{ max_fallbacks }}" type="button">إضافة مزوّد بديل</button>
+            </fieldset>
+          </details>
+          <template id="fallback-template">
+            <div class="fallback-row">
+              <select class="fallback-provider" dir="ltr" aria-label="المزوّد البديل">
+                {% for id, provider in providers.items() %}
+                <option value="{{ id }}" data-placeholder="{{ provider.placeholder }}"
+                        data-structured="{{ 'true' if id in structured_providers else 'false' }}">{{ provider.label }}</option>
+                {% endfor %}
+              </select>
+              <input class="fallback-key" dir="ltr" type="password" aria-label="مفتاح المزوّد البديل"
+                     required maxlength="512" autocomplete="off" spellcheck="false">
+              <button class="download remove-fallback" type="button">إزالة</button>
+            </div>
+          </template>
+          <div class="page-fields">
+            <div class="field">
+              <label for="start-page">صفحة البداية</label>
+              <input id="start-page" type="number" min="1" max="{{ max_start_page }}" value="1" required>
+            </div>
+            <div class="field">
+              <label for="page-count">عدد الصفحات</label>
+              <input id="page-count" type="number" min="1" max="{{ max_pages }}" value="1" required>
+            </div>
+          </div>
+          <p class="hint settings-hint">صفحة ١ فيها أحدث الإعلانات. كل دفعة حتى {{ max_pages }} صفحات.</p>
+          <button class="primary" id="submit-scan" type="submit"><span class="scan-mark" aria-hidden="true"></span> ابدأ الفحص</button>
+        </form>
+      </section>
+
+      <section class="panel results" aria-labelledby="results-title">
+        <div class="results-header">
+          <h2 id="results-title">نتائج الفحص</h2>
+          <form class="export-actions" id="export-form" method="post" enctype="multipart/form-data" action="{{ url_for('download_results') }}">
+            <input id="export-report" type="hidden" name="report">
+            <button class="download" id="download-results" type="submit" disabled>تنزيل <bdi>JSON</bdi> <span aria-hidden="true">↓</span></button>
+            <button class="download" id="view-json" type="button" aria-controls="json-preview" aria-expanded="false" disabled>عرض <bdi>JSON</bdi></button>
+          </form>
+        </div>
+
+        <dl class="stats">
+          <div><dt>الإعلانات المكتشفة</dt><dd id="article-count">٠</dd></div>
+          <div><dt id="success-label">عمليات مستخرجة</dt><dd id="success-count">٠</dd></div>
+          <div><dt>أخطاء الفحص</dt><dd id="error-count">٠</dd></div>
+        </dl>
+
+        <div class="scan-progress" id="scan-progress" hidden>
+          <progress id="progress-bar" max="1" aria-label="الإعلانات اللي بدأ فحصها"></progress>
+        </div>
+        <p class="notice" id="scan-status" role="status" hidden></p>
+        <div class="json-preview" id="json-preview" hidden>
+          <label for="json-text">محتوى ملف <bdi>JSON</bdi></label>
+          <div class="copy-controls">
+            <button class="download" id="copy-json" type="button">نسخ</button>
+            <span class="hint" id="copy-status" role="status"></span>
+          </div>
+          <textarea id="json-text" dir="ltr" rows="9" readonly spellcheck="false"></textarea>
+        </div>
+        <div id="empty-state" class="empty-state">
+          <div class="document-mark" aria-hidden="true"><span></span></div>
+          <p>النتائج هتظهر هنا أثناء الفحص.</p>
+        </div>
+        <div class="result-list" id="result-list"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
