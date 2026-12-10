@@ -29,6 +29,28 @@ HTML_LIMIT = 3 * 1024 * 1024
 IMAGE_LIMIT = 6 * 1024 * 1024
 
 
+class ScanCancelled(Exception):
+    pass
+
+
+class ScanSession(requests.Session):
+    def __init__(self, cancelled):
+        super().__init__()
+        self.cancelled = cancelled
+
+    def request(self, *args, **kwargs):
+        if self.cancelled.is_set():
+            raise ScanCancelled
+        return super().request(*args, **kwargs)
+
+
+def scan_wait(seconds, cancelled=None):
+    if cancelled is None:
+        sleep(seconds)
+    elif cancelled.wait(seconds):
+        raise ScanCancelled
+
+
 def source_url(base, link):
     if not link:
         return None
@@ -121,7 +143,7 @@ def category_page(session, url):
     return posts, next_url
 
 
-def posts_published_on(session, day):
+def posts_published_on(session, day, *, cancelled=None):
     # WordPress accepts these bounds in the site's local time. Filter the results again
     # because the end bound can include a post published at midnight the next day.
     params = {
@@ -162,8 +184,15 @@ def posts_published_on(session, day):
         last_page = total_pages
         page += 1
         if page <= last_page:
-            sleep(0.25)
+            scan_wait(0.25, cancelled)
     return posts, page - 1
+
+
+def archive_notices(posts):
+    return [
+        {"title": listing.title, "scope": listing.scope, "article_url": url, "published_at": listing.published_at}
+        for url, listing in posts.items()
+    ]
 
 
 def article_images(session, url, scope):
@@ -196,9 +225,10 @@ def article_images(session, url, scope):
 
 
 class OCRChain:
-    def __init__(self, credentials, structured):
+    def __init__(self, credentials, structured, *, cancelled=None):
         self.credentials = credentials
         self.structured = structured
+        self.cancelled = cancelled
         self.supports_mixed = any(provider in STRUCTURED_PROVIDERS for provider, _ in credentials)
         self.active = 0
         self.blocked = set()
@@ -220,7 +250,7 @@ class OCRChain:
         if available and not any(self.ready(index) for index in available):
             remaining = min(self.retry_at[index] for index in available) - monotonic()
             if 0 < remaining <= 10:
-                sleep(remaining)
+                scan_wait(remaining, self.cancelled)
         previous_error = None
         for index in order:
             if not self.ready(index):
@@ -233,7 +263,7 @@ class OCRChain:
                     "position": index + 1,
                     "reason": str(previous_error),
                 }
-                sleep(IMAGE_PAUSE_SECONDS)
+                scan_wait(IMAGE_PAUSE_SECONDS, self.cancelled)
             try:
                 if self.structured or mixed:
                     extraction = extract_opportunities(
@@ -277,9 +307,10 @@ class OCRChain:
         raise ScanError(f"المزوّدون ما قدروش يكمّلوا فحص الصورة. {details}".strip())
 
 
-def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="raw", fallbacks=(), *, publication_date=None):
+def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="raw", fallbacks=(), *,
+         publication_date=None, cancelled=None):
     structured = mode == "structured"
-    chain = OCRChain([(provider, api_key), *fallbacks], structured)
+    chain = OCRChain([(provider, api_key), *fallbacks], structured, cancelled=cancelled)
     scanned_images = {}
     previous_image = False
     selection = {"publication_date": publication_date.isoformat()} if publication_date else {
@@ -291,15 +322,18 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
         "ocr_provider": provider,
         "ocr_model": chain.models[0],
         "mode": mode,
+        "can_stop": cancelled is not None,
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         **selection,
     }
 
-    with requests.Session() as source, requests.Session() as ocr_session:
+    source_session = requests.Session() if cancelled is None else ScanSession(cancelled)
+    provider_session = requests.Session() if cancelled is None else ScanSession(cancelled)
+    with source_session as source, provider_session as ocr_session:
         source.headers["User-Agent"] = "HotInformationOCR/1.0"
         if publication_date:
             try:
-                posts, pages_scanned = posts_published_on(source, publication_date)
+                posts, pages_scanned = posts_published_on(source, publication_date, cancelled=cancelled)
             except ScanError as error:
                 yield {"type": "fatal", "message": str(error)}
                 return
@@ -320,10 +354,13 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
                 visited.add(url)
                 posts.update(current_posts)
                 url = next_url
-                sleep(0.25)
+                scan_wait(0.25, cancelled)
             pages_scanned = len(visited)
 
-        yield {"type": "discovered", "pages": pages_scanned, "total": len(posts)}
+        discovered = {"type": "discovered", "pages": pages_scanned, "total": len(posts)}
+        if publication_date:
+            discovered["notices"] = archive_notices(posts)
+        yield discovered
         for index, (article_url, listing) in enumerate(posts.items(), 1):
             title = listing.title
             yield {"type": "progress", "current": index, "title": title}
@@ -348,7 +385,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
                 try:
                     if cache_key not in scanned_images:
                         if previous_image:
-                            sleep(IMAGE_PAUSE_SECONDS)
+                            scan_wait(IMAGE_PAUSE_SECONDS, cancelled)
                         previous_image = True
                         image, _, mime_type = get_source(source, image_url, IMAGE_LIMIT, image=True)
                         scanned_images[cache_key] = yield from chain.read_image(ocr_session, image, mime_type, mixed=scope == MIXED)

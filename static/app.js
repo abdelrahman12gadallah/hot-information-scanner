@@ -16,6 +16,8 @@ const showKey = document.querySelector("#show-key");
 const scanBy = document.querySelector("#scan-by");
 const dateFields = document.querySelector("#date-fields");
 const publicationDate = document.querySelector("#publication-date");
+const dateHint = document.querySelector("#date-hint");
+const showDateNotices = document.querySelector("#show-date-notices");
 const pageFields = document.querySelector("#page-fields");
 const pageHint = document.querySelector("#page-hint");
 const startingPage = document.querySelector("#start-page");
@@ -36,6 +38,10 @@ const progressBox = document.querySelector("#scan-progress");
 const progress = document.querySelector("#progress-bar");
 const status = document.querySelector("#scan-status");
 const resumeScan = document.querySelector("#resume-scan");
+const stopScan = document.querySelector("#stop-scan");
+const archive = document.querySelector("#archive-notices");
+const archiveTitle = document.querySelector("#archive-title");
+const archiveList = document.querySelector("#archive-list");
 const emptyState = document.querySelector("#empty-state");
 const list = document.querySelector("#result-list");
 const articleCount = document.querySelector("#article-count");
@@ -43,6 +49,7 @@ const successCount = document.querySelector("#success-count");
 const successLabel = document.querySelector("#success-label");
 const errorCount = document.querySelector("#error-count");
 const number = new Intl.NumberFormat("ar-EG");
+const dateFormat = new Intl.DateTimeFormat("ar-EG", {dateStyle: "long", timeZone: "UTC"});
 const providerNames = Object.fromEntries([...providerInput.options].map(option => [option.value, option.textContent]));
 const statusLabels = {ok: "تم استخراج النص", no_text: "مفيش نص", no_opportunities: "مفيش عمليات مقروءة", partial: "استخراج جزئي", error: "خطأ في الفحص"};
 const appRoot = form.dataset.appRoot;
@@ -114,11 +121,21 @@ updateProvider();
 
 function updateScanSelection() {
   const byDate = scanBy.value === "date";
-  dateFields.hidden = publicationDate.disabled = !byDate;
-  pageFields.hidden = pageHint.hidden = startingPage.disabled = pageCount.disabled = byDate;
+  dateFields.hidden = !byDate;
+  pageFields.hidden = pageHint.hidden = byDate;
+  publicationDate.disabled = !byDate || submit.disabled;
+  startingPage.disabled = pageCount.disabled = byDate || submit.disabled;
+  dateHint.textContent = publicationDate.value
+    ? `${formattedDate(publicationDate.value)} · توقيت القاهرة`
+    : "اختاري تاريخ النشر بتوقيت القاهرة.";
+}
+
+function formattedDate(day) {
+  return dateFormat.format(new Date(`${day}T00:00:00Z`));
 }
 
 scanBy.addEventListener("change", updateScanSelection);
+publicationDate.addEventListener("input", updateScanSelection);
 updateScanSelection();
 
 function updateStatus(text, isError = false) {
@@ -126,6 +143,61 @@ function updateStatus(text, isError = false) {
   status.classList.toggle("problem", isError);
   status.textContent = text;
 }
+
+function renderArchive(day, notices) {
+  const scopeLabels = {tender: "مناقصة", practice: "ممارسة", mixed: "إعلان مختلط"};
+  archiveTitle.textContent = `إعلانات ${formattedDate(day)} (${number.format(notices.length)})`;
+  archiveList.replaceChildren(...notices.map(notice => {
+    const item = document.createElement("li");
+    const link = document.createElement("a");
+    const type = document.createElement("span");
+    link.href = notice.article_url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = notice.title;
+    type.className = "hint";
+    type.textContent = scopeLabels[notice.scope] ?? "";
+    item.append(link, type);
+    return item;
+  }));
+  archive.hidden = !notices.length;
+  archive.open = Boolean(notices.length);
+  if (notices.length) emptyState.hidden = true;
+}
+
+function emptyDateMessage(day) {
+  return `مفيش مناقصات أو ممارسات منشورة يوم ${formattedDate(day)}.`;
+}
+
+showDateNotices.addEventListener("click", async () => {
+  if (submit.disabled || !publicationDate.reportValidity()) return;
+  const day = publicationDate.value;
+  submit.disabled = scanBy.disabled = publicationDate.disabled = showDateNotices.disabled = true;
+  updateStatus(`جاري جلب إعلانات ${formattedDate(day)}…`);
+  try {
+    const response = await fetch(`${appRoot}api/notices?publication_date=${encodeURIComponent(day)}`, {
+      cache: "no-store", signal: AbortSignal.timeout(20000),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new ScanRequestError(payload.error);
+    if (payload.publication_date !== day || !Array.isArray(payload.notices)) throw new ScanRequestError();
+    if (report?.publication_date !== day) {
+      resetResults(selectedMode());
+      report.publication_date = day;
+      report.status = "listed";
+      scanJob = null;
+      saveScanJob();
+    }
+    articleCount.textContent = number.format(payload.notices.length);
+    renderArchive(day, payload.notices);
+    if (payload.notices.length) status.hidden = true;
+    else updateStatus(emptyDateMessage(day));
+  } catch (error) {
+    updateStatus(error instanceof ScanRequestError && error.message ? error.message : "تعذّر جلب إعلانات التاريخ. جرّبي تاني.", true);
+  } finally {
+    submit.disabled = scanBy.disabled = publicationDate.disabled = showDateNotices.disabled = false;
+  }
+});
 
 async function copyText(textarea, feedback, message) {
   try {
@@ -174,6 +246,7 @@ function addResult(result) {
     report.summary.opportunities += result.opportunities?.length ?? 0;
     if (result.status === "no_opportunities") report.summary.no_opportunities += 1;
     downloadExcel.disabled = report.summary.opportunities === 0;
+    if (report.summary.opportunities) download.disabled = viewJson.disabled = false;
     if (result.opportunities?.length) updateApplicantSummary(result.opportunities);
   }
   successCount.textContent = number.format(report.summary.opportunities ?? report.summary.extracted);
@@ -253,6 +326,7 @@ function applyEvent(event) {
     case "start": {
       const {type, ...metadata} = event;
       Object.assign(report, metadata);
+      stopScan.hidden = !metadata.can_stop;
       if (metadata.publication_date) {
         scanBy.value = "date";
         publicationDate.value = metadata.publication_date;
@@ -263,7 +337,7 @@ function applyEvent(event) {
         pageCount.value = metadata.pages_requested;
         updateScanSelection();
       }
-      download.disabled = viewJson.disabled = false;
+      if (report.mode === "raw") download.disabled = viewJson.disabled = false;
       break;
     }
     case "discovered":
@@ -272,6 +346,7 @@ function applyEvent(event) {
       articleCount.textContent = number.format(event.total);
       progress.max = Math.max(1, event.total);
       progress.value = 0;
+      if (report.publication_date && Array.isArray(event.notices)) renderArchive(report.publication_date, event.notices);
       break;
     case "progress":
       progress.value = event.current;
@@ -292,15 +367,25 @@ function applyEvent(event) {
       report.error = event.message;
       updateStatus(event.message, true);
       break;
+    case "stopped":
+      report.status = "stopped";
+      stopScan.hidden = true;
+      updateStatus(report.summary.extracted
+        ? "تم إيقاف الفحص. تقدري تنزّلي النتائج اللي خلصت."
+        : "تم إيقاف الفحص.");
+      break;
     case "done":
       report.status = report.warnings.length || report.summary.errors ? "completed_with_errors" : "completed";
       if (report.warnings.length) {
         updateStatus(report.warnings.map(item => item.message).join(" "), true);
+      } else if (report.mode === "structured" && report.summary.articles && !report.summary.opportunities) {
+        updateStatus("الإعلانات موجودة، ومفيش عمليات اتقرأت بنجاح للتنزيل. راجعي تفاصيل الفحص.", report.summary.errors > 0);
       } else if (report.summary.errors) {
         updateStatus("الفحص خلص. راجع تفاصيل الصور اللي حصل فيها خطأ.", true);
       } else if (!report.summary.articles) {
+        download.disabled = viewJson.disabled = false;
         updateStatus(report.publication_date
-          ? `مفيش مناقصات أو ممارسات منشورة يوم ${report.publication_date}.`
+          ? emptyDateMessage(report.publication_date)
           : "مفيش مناقصات أو ممارسات مؤهلة في الصفحات المختارة.");
       } else {
         updateStatus("الفحص خلص. تقدر تنزّل ملف JSON.");
@@ -332,6 +417,9 @@ function resetResults(mode) {
   download.disabled = downloadExcel.disabled = viewJson.disabled = true;
   exportReport.value = "";
   jsonPreview.hidden = true;
+  archive.hidden = true;
+  archiveList.replaceChildren();
+  stopScan.hidden = resumeScan.hidden = true;
   applicantSummary.hidden = true;
   applicantSummary.open = false;
   applicantSummaryRows.replaceChildren();
@@ -425,6 +513,9 @@ async function requestScan(body) {
 
 async function followScan(body) {
   submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = scanBy.disabled = true;
+  showDateNotices.disabled = true;
+  stopScan.hidden = !report.can_stop;
+  updateScanSelection();
   resumeScan.hidden = true;
   progressBox.hidden = false;
   report.status = "running";
@@ -456,6 +547,9 @@ async function followScan(body) {
     updateStatus(report.error, true);
   } finally {
     submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = scanBy.disabled = false;
+    showDateNotices.disabled = false;
+    stopScan.hidden = !(scanJob && report.can_stop && report.status === "interrupted");
+    updateScanSelection();
     progressBox.hidden = true;
     if (!jsonPreview.hidden) jsonText.value = formatReport();
   }
@@ -488,6 +582,24 @@ form.addEventListener("submit", (event) => {
 
 resumeScan.addEventListener("click", () => {
   if (scanJob && !submit.disabled) followScan();
+});
+
+stopScan.addEventListener("click", async () => {
+  if (!scanJob || stopScan.disabled) return;
+  const job = scanJob;
+  stopScan.disabled = true;
+  try {
+    const response = await fetch(`${appRoot}api/scan-jobs/${job.id}`, {
+      method: "DELETE", cache: "no-store", signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok || (await response.json()).accepted !== true) throw new ScanRequestError();
+    if (scanJob === job && report.status === "interrupted" && !submit.disabled) followScan();
+    else if (scanJob === job && report.status === "running") updateStatus("جاري إيقاف الفحص…");
+  } catch {
+    if (scanJob === job && !stopScan.hidden) updateStatus("تعذّر إرسال طلب الإيقاف. جرّبي تاني.", true);
+  } finally {
+    stopScan.disabled = false;
+  }
 });
 
 function formatReport() {

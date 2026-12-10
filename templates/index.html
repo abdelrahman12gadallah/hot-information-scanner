@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#091513">
   <title>فاحص المناقصات | Hot Information</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=12) }}">
-  <script defer src="{{ url_for('static', filename='app.js', v=16) }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=13) }}">
+  <script defer src="{{ url_for('static', filename='app.js', v=20) }}"></script>
 </head>
 <body>
   <header class="site-header">
@@ -92,6 +92,7 @@
             <label for="publication-date">تاريخ النشر</label>
             <input id="publication-date" type="date" max="{{ today }}" value="{{ today }}" required aria-describedby="date-hint">
             <span id="date-hint" class="hint">حسب تاريخ النشر على Hot Information بتوقيت القاهرة.</span>
+            <button class="download" id="show-date-notices" type="button">عرض إعلانات التاريخ</button>
           </div>
           <div class="page-fields" id="page-fields" hidden>
             <div class="field">
@@ -129,7 +130,14 @@
           <progress id="progress-bar" max="1" aria-label="الإعلانات اللي بدأ فحصها"></progress>
         </div>
         <p class="notice" id="scan-status" role="status" hidden></p>
-        <button class="download" id="resume-scan" type="button" hidden>متابعة الفحص</button>
+        <div class="scan-actions">
+          <button class="download danger" id="stop-scan" type="button" hidden>إيقاف الفحص</button>
+          <button class="download" id="resume-scan" type="button" hidden>متابعة الفحص</button>
+        </div>
+        <details class="result archive-notices" id="archive-notices" hidden>
+          <summary id="archive-title"></summary>
+          <ol id="archive-list"></ol>
+        </details>
         <details id="applicant-summary" class="result applicant-summary" hidden>
           <summary>ملخص فئات المتقدمين</summary>
           <table aria-label="عدد الصفوف حسب فئات المتقدمين">

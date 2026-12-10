@@ -9,13 +9,14 @@ from queue import Empty, Full, Queue
 from threading import Event, Thread
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import requests
 from flask import Flask, Response, jsonify, render_template, request, send_file
 from waitress import serve
 
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN
-from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS
+from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS, ScanError
 from scan_jobs import ScanJobs
-from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, scan
+from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, scan
 from tender_excel import build_tender_workbook
 from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
 from tender_scope import is_in_scope_row
@@ -175,7 +176,19 @@ def stream_scan(events):
         cancelled.set()
 
 
-def scan_events(data):
+def parse_publication_date(value):
+    try:
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("اختاري تاريخ نشر صالح من التقويم.") from None
+    if day > datetime.now(SOURCE_TIMEZONE).date():
+        raise ValueError("اختاري تاريخ النهارده أو يوم قبله.")
+    return day
+
+
+def scan_events(data, *, cancelled=None):
     if not isinstance(data, dict):
         raise ValueError("بيانات الطلب مش صالحة.")
     mode = data.get("mode", "raw")
@@ -207,15 +220,8 @@ def scan_events(data):
     provider, key = credentials[0]
     publication_date = data.get("publication_date")
     if publication_date is not None:
-        try:
-            if not isinstance(publication_date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", publication_date):
-                raise ValueError
-            day = date.fromisoformat(publication_date)
-        except ValueError:
-            raise ValueError("اختاري تاريخ نشر صالح من التقويم.") from None
-        if day > datetime.now(SOURCE_TIMEZONE).date():
-            raise ValueError("اختاري تاريخ النهارده أو يوم قبله.")
-        return scan(key, 1, 1, provider, mode, credentials[1:], publication_date=day)
+        day = parse_publication_date(publication_date)
+        return scan(key, 1, 1, provider, mode, credentials[1:], publication_date=day, cancelled=cancelled)
 
     start_page = data.get("start_page")
     page_count = data.get("page_count")
@@ -224,7 +230,7 @@ def scan_events(data):
     if type(page_count) is not int or not 1 <= page_count <= MAX_PAGES:
         raise ValueError(f"عدد الصفحات لازم يكون من 1 لحد {MAX_PAGES}.")
 
-    return scan(key, start_page, page_count, provider, mode, credentials[1:])
+    return scan(key, start_page, page_count, provider, mode, credentials[1:], cancelled=cancelled)
 
 
 @app.post("/api/scan")
@@ -247,18 +253,39 @@ def scan_job_response(payload, status=200):
     return response
 
 
-@app.route("/api/scan-jobs/<job_id>", methods=("GET", "POST"))
+@app.get("/api/notices")
+def list_notices():
+    try:
+        day = parse_publication_date(request.args.get("publication_date"))
+    except ValueError as error:
+        return scan_job_response({"error": str(error)}, 400)
+    try:
+        with requests.Session() as source:
+            source.headers["User-Agent"] = "HotInformationOCR/1.0"
+            posts, _ = posts_published_on(source, day)
+    except ScanError as error:
+        return scan_job_response({"error": str(error)}, 502)
+    return scan_job_response({"publication_date": day.isoformat(), "notices": archive_notices(posts)})
+
+
+@app.route("/api/scan-jobs/<job_id>", methods=("GET", "POST", "DELETE"))
 def scan_job(job_id):
     if not re.fullmatch(r"[0-9a-f]{32}", job_id):
         return scan_job_response({"error": "معرّف الفحص مش صالح."}, 404)
     if request.method == "POST":
+        cancelled = Event()
         try:
-            events = scan_events(request.get_json(silent=True))
+            events = scan_events(request.get_json(silent=True), cancelled=cancelled)
         except ValueError as error:
             return scan_job_response({"error": str(error)}, 400)
-        if not scan_jobs.start(job_id, events):
+        if not scan_jobs.start(job_id, events, cancelled=cancelled):
             return scan_job_response({"error": "خدمة الفحص مشغولة حاليًا. جرّب بعد شوية."}, 503)
         return scan_job_response({"accepted": True}, 202)
+
+    if request.method == "DELETE":
+        if scan_jobs.stop(job_id):
+            return scan_job_response({"accepted": True})
+        return scan_job_response({"error": "الفحص المطلوب مش متاح للإيقاف."}, 404)
 
     after = request.args.get("after", "0")
     if not re.fullmatch(r"[0-9]{1,8}", after):

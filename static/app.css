@@ -114,6 +114,13 @@ a.hint { width: fit-content; text-underline-offset: 3px; }
 .download:hover:enabled { background: #345439; }
 .download:disabled { color: #a6bbb2; background: transparent; border-color: var(--line); }
 .download span { margin-inline-start: 4px; }
+.download.danger { color: #fff; background: #a62d33; border-color: #d45a60; }
+.download.danger:hover:enabled { background: #bc343b; }
+.download.danger:disabled { opacity: .6; }
+.scan-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.scan-actions:has(button:not([hidden])) { margin-bottom: 12px; }
+#date-fields { margin: 14px 0; }
+#show-date-notices { justify-self: start; }
 .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 23px 0 17px; }
 .stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 5px; background: var(--input); border: 1px solid #273e36; border-radius: 11px; padding: 12px; }
 .stats dt { font-size: .73rem; color: var(--muted); line-height: 1.5; }
@@ -173,6 +180,10 @@ progress { width: 100%; height: 7px; accent-color: var(--accent); }
 .applicant-summary th, .applicant-summary td { padding: 6px; text-align: start; border-bottom: 1px solid var(--line); }
 .applicant-summary td[dir="ltr"] { text-align: right; }
 .result a { color: var(--accent); font-size: .82rem; margin-inline-end: 12px; }
+.archive-notices { margin-bottom: 12px; }
+.archive-notices ol { margin: 10px 0 0; padding-inline-start: 25px; }
+.archive-notices li { padding: 8px 0; line-height: 1.6; }
+.archive-notices li + li { border-top: 1px solid var(--line); }
 .opportunities { margin: 10px 0; padding-inline-start: 24px; }
 .opportunities > li { padding: 10px 0; }
 .opportunities > li + li { border-top: 1px solid var(--line); }
