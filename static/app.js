@@ -45,7 +45,8 @@ const errorCount = document.querySelector("#error-count");
 const number = new Intl.NumberFormat("ar-EG");
 const providerNames = Object.fromEntries([...providerInput.options].map(option => [option.value, option.textContent]));
 const statusLabels = {ok: "تم استخراج النص", no_text: "مفيش نص", no_opportunities: "مفيش عمليات مقروءة", partial: "استخراج جزئي", error: "خطأ في الفحص"};
-const savedJobKey = "hot-information-scan-job";
+const appRoot = form.dataset.appRoot;
+const savedJobKey = appRoot === "/" ? "hot-information-scan-job" : `hot-information-scan-job:${appRoot}`;
 const retryableScanStatuses = new Set([408, 429, 500, 502, 503, 504]);
 let report;
 let scanJob;
@@ -380,7 +381,7 @@ function delay(milliseconds) {
 }
 
 async function requestScan(body) {
-  const path = `/api/scan-jobs/${scanJob.id}`;
+  const path = `${appRoot}api/scan-jobs/${scanJob.id}`;
   const url = body ? path : `${path}?after=${scanJob.after}`;
   let lastError;
   for (const pause of [0, 1000, 3000, 6000]) {
