@@ -9,7 +9,7 @@ MIXED = "mixed"
 INCLUDED_TYPES = (TENDER, PRACTICE)
 ARABIC_PREFIX = r"[وف]?(?:بال|كال|لل|ال|ب|ل)?"
 PROCESS_WORD = re.compile(
-    rf"\b(?:(?P<tender>{ARABIC_PREFIX}مناقص(?:ة|ه|ات)|tenders?)"
+    rf"\b(?:(?P<tender>{ARABIC_PREFIX}منا[قف]ص(?:ة|ه|ات)|tenders?)"
     rf"|(?P<practice>{ARABIC_PREFIX}ممارس(?:ة|ه|ات)|(?:general|public|limited)[\s-]+(?:procurement[\s-]+)?practices?|public[\s-]+negotiations?)"
     rf"|(?P<auction>{ARABIC_PREFIX}(?:مزايد(?:ة|ه|ات|تان|تين)|مزاد(?:ات)?)|auctions?))\b"
 )
@@ -26,6 +26,7 @@ PROCESS_DETAIL = re.compile(
 class Listing:
     title: str
     scope: str
+    published_at: str | None = None
 
 
 def scope_text(text):

@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -15,7 +15,7 @@ from waitress import serve
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN
 from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS
 from scan_jobs import ScanJobs
-from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, scan
+from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, scan
 from tender_excel import build_tender_workbook
 from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
 from tender_scope import is_in_scope_row
@@ -41,6 +41,7 @@ def home():
         "index.html", category_url=CATEGORY_URL, max_pages=MAX_PAGES, max_start_page=MAX_START_PAGE,
         providers=PROVIDERS, default_provider=DEFAULT_PROVIDER, structured_model=GEMINI_STRUCTURED_MODEL,
         structured_providers=STRUCTURED_PROVIDERS, max_fallbacks=MAX_FALLBACKS,
+        today=datetime.now(SOURCE_TIMEZONE).date().isoformat(),
     )
 
 
@@ -203,6 +204,19 @@ def scan_events(data):
         credentials.append((provider, key))
         used_keys.add(key)
 
+    provider, key = credentials[0]
+    publication_date = data.get("publication_date")
+    if publication_date is not None:
+        try:
+            if not isinstance(publication_date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", publication_date):
+                raise ValueError
+            day = date.fromisoformat(publication_date)
+        except ValueError:
+            raise ValueError("اختاري تاريخ نشر صالح من التقويم.") from None
+        if day > datetime.now(SOURCE_TIMEZONE).date():
+            raise ValueError("اختاري تاريخ النهارده أو يوم قبله.")
+        return scan(key, 1, 1, provider, mode, credentials[1:], publication_date=day)
+
     start_page = data.get("start_page")
     page_count = data.get("page_count")
     if type(start_page) is not int or not 1 <= start_page <= MAX_START_PAGE:
@@ -210,7 +224,6 @@ def scan_events(data):
     if type(page_count) is not int or not 1 <= page_count <= MAX_PAGES:
         raise ValueError(f"عدد الصفحات لازم يكون من 1 لحد {MAX_PAGES}.")
 
-    provider, key = credentials[0]
     return scan(key, start_page, page_count, provider, mode, credentials[1:])
 
 

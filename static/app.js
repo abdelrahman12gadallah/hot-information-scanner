@@ -13,6 +13,11 @@ const fallbackTemplate = document.querySelector("#fallback-template");
 const addFallback = document.querySelector("#add-fallback");
 const keyInput = document.querySelector("#api-key");
 const showKey = document.querySelector("#show-key");
+const scanBy = document.querySelector("#scan-by");
+const dateFields = document.querySelector("#date-fields");
+const publicationDate = document.querySelector("#publication-date");
+const pageFields = document.querySelector("#page-fields");
+const pageHint = document.querySelector("#page-hint");
 const startingPage = document.querySelector("#start-page");
 const pageCount = document.querySelector("#page-count");
 const submit = document.querySelector("#submit-scan");
@@ -105,6 +110,15 @@ providerInput.addEventListener("change", () => {
 });
 modeInput.addEventListener("change", updateProvider);
 updateProvider();
+
+function updateScanSelection() {
+  const byDate = scanBy.value === "date";
+  dateFields.hidden = publicationDate.disabled = !byDate;
+  pageFields.hidden = pageHint.hidden = startingPage.disabled = pageCount.disabled = byDate;
+}
+
+scanBy.addEventListener("change", updateScanSelection);
+updateScanSelection();
 
 function updateStatus(text, isError = false) {
   status.hidden = false;
@@ -238,6 +252,16 @@ function applyEvent(event) {
     case "start": {
       const {type, ...metadata} = event;
       Object.assign(report, metadata);
+      if (metadata.publication_date) {
+        scanBy.value = "date";
+        publicationDate.value = metadata.publication_date;
+        updateScanSelection();
+      } else if (metadata.start_page) {
+        scanBy.value = "pages";
+        startingPage.value = metadata.start_page;
+        pageCount.value = metadata.pages_requested;
+        updateScanSelection();
+      }
       download.disabled = viewJson.disabled = false;
       break;
     }
@@ -274,7 +298,9 @@ function applyEvent(event) {
       } else if (report.summary.errors) {
         updateStatus("الفحص خلص. راجع تفاصيل الصور اللي حصل فيها خطأ.", true);
       } else if (!report.summary.articles) {
-        updateStatus("مفيش مناقصات أو ممارسات مؤهلة في الصفحات المختارة.");
+        updateStatus(report.publication_date
+          ? `مفيش مناقصات أو ممارسات منشورة يوم ${report.publication_date}.`
+          : "مفيش مناقصات أو ممارسات مؤهلة في الصفحات المختارة.");
       } else {
         updateStatus("الفحص خلص. تقدر تنزّل ملف JSON.");
       }
@@ -397,12 +423,12 @@ async function requestScan(body) {
 }
 
 async function followScan(body) {
-  submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = true;
+  submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = scanBy.disabled = true;
   resumeScan.hidden = true;
   progressBox.hidden = false;
   report.status = "running";
   delete report.error;
-  updateStatus(body ? "جاري قراءة صفحات المناقصات…" : "جاري متابعة الفحص…");
+  updateStatus(body ? "جاري قراءة إعلانات المناقصات…" : "جاري متابعة الفحص…");
 
   try {
     if (body) await requestScan(body);
@@ -428,7 +454,7 @@ async function followScan(body) {
     resumeScan.hidden = !scanJob;
     updateStatus(report.error, true);
   } finally {
-    submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = false;
+    submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = scanBy.disabled = false;
     progressBox.hidden = true;
     if (!jsonPreview.hidden) jsonText.value = formatReport();
   }
@@ -439,6 +465,9 @@ form.addEventListener("submit", (event) => {
   if (submit.disabled) return;
 
   const mode = selectedMode();
+  const selection = scanBy.value === "date"
+    ? {publication_date: publicationDate.value}
+    : {start_page: Number(startingPage.value), page_count: Number(pageCount.value)};
   const body = JSON.stringify({
     provider: providerInput.value,
     mode,
@@ -447,8 +476,7 @@ form.addEventListener("submit", (event) => {
       provider: row.querySelector(".fallback-provider").value,
       api_key: row.querySelector(".fallback-key").value.trim(),
     })),
-    start_page: Number(startingPage.value),
-    page_count: Number(pageCount.value),
+    ...selection,
   });
   resetResults(mode);
   const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");

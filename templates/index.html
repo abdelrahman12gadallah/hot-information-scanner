@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#091513">
   <title>فاحص المناقصات | Hot Information</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=12) }}">
-  <script defer src="{{ url_for('static', filename='app.js', v=14) }}"></script>
+  <script defer src="{{ url_for('static', filename='app.js', v=15) }}"></script>
 </head>
 <body>
   <header class="site-header">
@@ -81,17 +81,29 @@
               <button class="download remove-fallback" type="button">إزالة</button>
             </div>
           </template>
-          <div class="page-fields">
+          <div class="field">
+            <label for="scan-by">اختيار الإعلانات</label>
+            <select id="scan-by">
+              <option value="date">حسب تاريخ النشر</option>
+              <option value="pages">حسب رقم الصفحة</option>
+            </select>
+          </div>
+          <div class="field" id="date-fields">
+            <label for="publication-date">تاريخ النشر</label>
+            <input id="publication-date" type="date" max="{{ today }}" value="{{ today }}" required aria-describedby="date-hint">
+            <span id="date-hint" class="hint">حسب تاريخ النشر على Hot Information بتوقيت القاهرة.</span>
+          </div>
+          <div class="page-fields" id="page-fields" hidden>
             <div class="field">
               <label for="start-page">صفحة البداية</label>
-              <input id="start-page" type="number" min="1" max="{{ max_start_page }}" value="1" required>
+              <input id="start-page" type="number" min="1" max="{{ max_start_page }}" value="1" required disabled>
             </div>
             <div class="field">
               <label for="page-count">عدد الصفحات</label>
-              <input id="page-count" type="number" min="1" max="{{ max_pages }}" value="1" required>
+              <input id="page-count" type="number" min="1" max="{{ max_pages }}" value="1" required disabled>
             </div>
           </div>
-          <p class="hint settings-hint">صفحة ١ فيها أحدث الإعلانات. كل دفعة حتى {{ max_pages }} صفحات.</p>
+          <p id="page-hint" class="hint settings-hint" hidden>صفحة ١ فيها أحدث الإعلانات. كل دفعة حتى {{ max_pages }} صفحات.</p>
           <button class="primary" id="submit-scan" type="submit"><span class="scan-mark" aria-hidden="true"></span> ابدأ الفحص</button>
         </form>
       </section>

@@ -1,7 +1,9 @@
+import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from time import monotonic, sleep
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urljoin, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -16,6 +18,10 @@ from tender_scope import MIXED, Listing, classify_listing, has_auction
 SOURCE = "https://hotinformation.news"
 CATEGORY_PATH = "/category/مناقصات/"
 CATEGORY_URL = requests.Request("GET", SOURCE + CATEGORY_PATH).prepare().url
+SOURCE_TIMEZONE = ZoneInfo("Africa/Cairo")
+DAY_POSTS_URL = f"{SOURCE}/wp-json/wp/v2/posts"
+TENDER_CATEGORY_ID = 27
+POSTS_PER_REQUEST = 100
 MAX_PAGES = 5
 MAX_START_PAGE = 100_000
 SOURCE_HOSTS = {"hotinformation.news", "www.hotinformation.news"}
@@ -37,7 +43,15 @@ def source_url(base, link):
         return None
 
 
-def get_source(session, url, limit, *, image=False):
+SOURCE_FORMATS = {
+    "html": ({"text/html", "application/xhtml+xml"}, "المصدر مش راجع بصفحة HTML."),
+    "image": ({"image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/tiff"}, "الرابط مش راجع بصورة بصيغة مدعومة."),
+    "json": ({"application/json"}, "المصدر مش راجع ببيانات أرشيف التاريخ."),
+}
+
+
+def read_source(session, url, limit, kind):
+    formats, format_error = SOURCE_FORMATS[kind]
     try:
         for _ in range(4):
             with session.get(url, timeout=(5, 12), stream=True, allow_redirects=False) as response:
@@ -53,21 +67,31 @@ def get_source(session, url, limit, *, image=False):
                     raise ScanError(f"المصدر رجّع خطأ HTTP {response.status_code}.")
 
                 content_type = response.headers.get("Content-Type", "").partition(";")[0].lower()
-                if image and content_type not in {"image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/tiff"}:
-                    raise ScanError("الرابط مش راجع بصورة بصيغة مدعومة.")
-                if not image and content_type not in {"text/html", "application/xhtml+xml"}:
-                    raise ScanError("المصدر مش راجع بصفحة HTML.")
+                if content_type not in formats:
+                    raise ScanError(format_error)
 
                 data = bytearray()
                 for chunk in response.iter_content(chunk_size=64 * 1024):
                     data.extend(chunk)
                     if len(data) > limit:
                         raise ScanError("حجم الملف أكبر من الحد المسموح.")
-                return bytes(data), url, content_type
+                return bytes(data), url, content_type, response.headers
 
         raise ScanError("رابط المصدر فيه تحويلات كتير.")
     except requests.RequestException:
         raise ScanError("الاتصال بالمصدر اتعطّل أو انتهت مهلته.") from None
+
+
+def get_source(session, url, limit, *, image=False):
+    return read_source(session, url, limit, "image" if image else "html")[:3]
+
+
+def eligible_listing(link, title, summary, *, published_at=None):
+    scope = classify_listing(title, *summary)
+    slug = unquote(urlsplit(link).path).replace("-", " ")
+    if scope and (scope == MIXED or not has_auction(slug)):
+        return Listing(title, scope, published_at)
+    return None
 
 
 def category_page(session, url):
@@ -84,10 +108,9 @@ def category_page(session, url):
         title = anchor.get_text(" ", strip=True)
         card = anchor.find_parent("article") or anchor.find_parent(class_="mg-blog-post-box")
         summary = [node.get_text(" ", strip=True) for node in card.select("p, .entry-summary")] if card else []
-        scope = classify_listing(title, *summary)
-        slug = unquote(urlsplit(link).path).replace("-", " ")
-        if scope and (scope == MIXED or not has_auction(slug)):
-            posts[link] = Listing(title, scope)
+        listing = eligible_listing(link, title, summary)
+        if listing:
+            posts[link] = listing
     next_link = page.select_one(".pagination a.next[href], .nav-links a.next.page-numbers[href]")
     next_url = source_url(url, next_link["href"]) if next_link else None
     if next_url:
@@ -96,6 +119,51 @@ def category_page(session, url):
         if not re.fullmatch(re.escape(category_path) + r"/page/[0-9]+/?", unquote(urlsplit(next_url).path)):
             next_url = None
     return posts, next_url
+
+
+def posts_published_on(session, day):
+    # WordPress accepts these bounds in the site's local time. Filter the results again
+    # because the end bound can include a post published at midnight the next day.
+    params = {
+        "categories": TENDER_CATEGORY_ID,
+        "after": datetime.combine(day, time.min).isoformat(),
+        "before": datetime.combine(day + timedelta(days=1), time.min).isoformat(),
+        "per_page": POSTS_PER_REQUEST,
+        "_fields": "date,link,title,excerpt",
+    }
+    posts = {}
+    page, last_page = 1, 1
+    while page <= last_page:
+        url = f"{DAY_POSTS_URL}?{urlencode(dict(params, page=page))}"
+        data, _, _, headers = read_source(session, url, HTML_LIMIT, "json")
+        try:
+            records = json.loads(data)
+            total_pages = int(headers["X-WP-TotalPages"])
+            if not isinstance(records, list) or total_pages < 0 or (not total_pages and records):
+                raise ValueError
+            for record in records:
+                published = datetime.fromisoformat(record["date"])
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=SOURCE_TIMEZONE)
+                else:
+                    published = published.astimezone(SOURCE_TIMEZONE)
+                if published.date() != day:
+                    continue
+                link = source_url(SOURCE, record["link"])
+                if not link:
+                    continue
+                title = BeautifulSoup(record["title"]["rendered"], "html.parser").get_text(" ", strip=True)
+                excerpt = BeautifulSoup(record["excerpt"]["rendered"], "html.parser").get_text(" ", strip=True)
+                listing = eligible_listing(link, title, [excerpt], published_at=published.isoformat())
+                if listing:
+                    posts[link] = listing
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ScanError("أرشيف التاريخ رجّع بيانات غير صالحة. جرّبي الفحص مرة تانية.") from None
+        last_page = total_pages
+        page += 1
+        if page <= last_page:
+            sleep(0.25)
+    return posts, page - 1
 
 
 def article_images(session, url, scope):
@@ -209,14 +277,14 @@ class OCRChain:
         raise ScanError(f"المزوّدون ما قدروش يكمّلوا فحص الصورة. {details}".strip())
 
 
-def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="raw", fallbacks=()):
+def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="raw", fallbacks=(), *, publication_date=None):
     structured = mode == "structured"
     chain = OCRChain([(provider, api_key), *fallbacks], structured)
-    url = CATEGORY_URL if start_page == 1 else f"{CATEGORY_URL}page/{start_page}/"
-    posts = {}
-    visited = set()
     scanned_images = {}
     previous_image = False
+    selection = {"publication_date": publication_date.isoformat()} if publication_date else {
+        "start_page": start_page, "pages_requested": page_count,
+    }
     yield {
         "type": "start",
         "source": CATEGORY_URL,
@@ -224,37 +292,47 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
         "ocr_model": chain.models[0],
         "mode": mode,
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "start_page": start_page,
-        "pages_requested": page_count,
+        **selection,
     }
 
     with requests.Session() as source, requests.Session() as ocr_session:
         source.headers["User-Agent"] = "HotInformationOCR/1.0"
-        for _ in range(page_count):
-            if not url or url in visited:
-                break
+        if publication_date:
             try:
-                current_posts, next_url = category_page(source, url)
-            except StopScan as error:
+                posts, pages_scanned = posts_published_on(source, publication_date)
+            except ScanError as error:
                 yield {"type": "fatal", "message": str(error)}
                 return
-            except ScanError as error:
-                yield {"type": "warning", "message": str(error), "url": url}
-                break
-            visited.add(url)
-            posts.update(current_posts)
-            url = next_url
-            sleep(0.25)
+        else:
+            posts, visited = {}, set()
+            url = CATEGORY_URL if start_page == 1 else f"{CATEGORY_URL}page/{start_page}/"
+            for _ in range(page_count):
+                if not url or url in visited:
+                    break
+                try:
+                    current_posts, next_url = category_page(source, url)
+                except StopScan as error:
+                    yield {"type": "fatal", "message": str(error)}
+                    return
+                except ScanError as error:
+                    yield {"type": "warning", "message": str(error), "url": url}
+                    break
+                visited.add(url)
+                posts.update(current_posts)
+                url = next_url
+                sleep(0.25)
+            pages_scanned = len(visited)
 
-        yield {"type": "discovered", "pages": len(visited), "total": len(posts)}
+        yield {"type": "discovered", "pages": pages_scanned, "total": len(posts)}
         for index, (article_url, listing) in enumerate(posts.items(), 1):
             title = listing.title
             yield {"type": "progress", "current": index, "title": title}
-            entry = {"title": title, "article_url": article_url, "published_at": None, "image_url": None}
+            entry = {"title": title, "article_url": article_url, "published_at": listing.published_at, "image_url": None}
             if not structured:
                 entry["text"] = None
             try:
-                images, entry["published_at"], scope = article_images(source, article_url, listing.scope)
+                images, article_date, scope = article_images(source, article_url, listing.scope)
+                entry["published_at"] = listing.published_at or article_date
             except StopScan as error:
                 yield {"type": "fatal", "message": str(error)}
                 return
