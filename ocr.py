@@ -1,13 +1,22 @@
 import base64
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from time import sleep
+from time import monotonic, sleep
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
+from applicant_eligibility import APPLICANT_CATEGORY_COLUMN, APPLICANT_ELIGIBILITY_PROMPT
+from tender_description import (
+    DESCRIPTION_FIELDS_KEY, DESCRIPTION_FIELDS_SCHEMA, DESCRIPTION_PROMPT, SHARED_DESCRIPTION_FIELDS_KEY,
+    format_export_descriptions,
+)
 from tender_import import REQUIRED_TITLE, import_schema, normalize_import_row
+from tender_scope import INCLUDED_TYPES, is_in_scope_row
+from tender_sectors import SECTOR_COLUMN, SECTOR_PROMPT
 
 DEFAULT_PROVIDER = "gemini"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -15,9 +24,16 @@ GEMINI_STRUCTURED_MODEL = "gemini-3.6-flash"
 OPENROUTER_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 STRUCTURED_PROVIDERS = {"gemini", "openrouter"}
 IMAGE_PAUSE_SECONDS = 1
+MAX_PROVIDER_RETRY_SECONDS = 8
+OCR_CONNECT_TIMEOUT_SECONDS = 5
+OCR_READ_TIMEOUT_SECONDS = 55
+GEMINI_READ_TIMEOUT_SECONDS = 120
+logger = logging.getLogger(__name__)
 NO_TEXT = "[NO_TEXT]"
 TRANSCRIPTION_PROMPT = (
-    "Transcribe this tender notice verbatim. Follow the reading order of the columns "
+    "Transcribe only tender and public/general/limited practice processes in this notice. "
+    "Omit every auction process, including its conditions, even in a mixed notice. "
+    "Follow the reading order of the eligible columns "
     "and preserve printed line breaks, spelling, punctuation, and spacing within numbers. "
     "Keep each digit in its original script and sequence, including numbers split across lines. "
     "Before returning the text, check dates, tender numbers, booklet prices, and deposits "
@@ -31,16 +47,16 @@ TRANSCRIPTION_PROMPT = (
 )
 MODEL_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
-EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخراج بيانات المناقصات والمزايدات والممارسات والتأجيلات من صور إعلانات الصحف المصرية.
+EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخراج بيانات المناقصات والممارسات من صور إعلانات الصحف المصرية.
 
-مهمتك: قراءة الصورة المرفقة بدقة واستخراج كل عملية/مناقصة/مزايدة/تأجيل كعنصر مستقل تماماً داخل مصفوفة JSON، مع دمج كافة البيانات المشتركة (اسم الجهة، الشركة القابضة/الوزارة، الإدارة، العنوان، الموقع الإلكتروني، الخط الساخن، الشروط العامة، القوانين الحاكمة) داخل وصف كل عملية حتى تكون كل عملية مكتملة وقابلة للنشر بمفردها.
+مهمتك: اقرأ الصورة بدقة واستخرج فقط المناقصات العامة والمحدودة والمحلية والممارسات العامة أو المحدودة، بما فيها التأجيلات والاستدراكات الخاصة بالعمليات المؤهلة. تجاهل تماماً المزادات والمزايدات بكل أنواعها وأي عملية لا يثبت أنها مناقصة أو ممارسة. لو الإعلان مختلط استخرج كل عملية مؤهلة لوحدها واستبعد عنوان المزايدة ووصفها وشروطها ومبالغها. أعد فرصاً فارغة لو مفيش عمليات مؤهلة. ضمّن البيانات المشتركة التي تسري بالفعل على كل عملية مؤهلة.
 
 قواعد الاستخراج والصياغة الصارمة:
-1. الفصل التام: إذا احتوت الصورة على أكثر من عملية (سواء في قائمة مرقمة أو جدول)، استخرج كل عملية كعنصر منفصل.
+1. الفصل التام: إذا احتوت الصورة على أكثر من عملية مؤهلة (سواء في قائمة مرقمة أو جدول)، استخرج كل عملية كعنصر منفصل. انسخ نوع العملية المثبت في الإعلان في العنوان وحدد opportunity_type بقيمة tender أو practice.
 2. صيغة العنوان (title): ابدأ بنوع الإجراء ثم شرطة ثم اسم العملية، مثال:
-   - "تأجيل — مشروع تنفيذ محطة..."
+   - "تأجيل مناقصة عامة — مشروع تنفيذ محطة..."
    - "المناقصة العامة رقم (...) — توريد..."
-   - "المزايدة العلنية رقم (...) — تأجير..."
+   - "الممارسة العامة رقم (...) — توريد..."
 3. صيغة الوصف (description): اكتب فقرة واحدة مترابطة باللغة العربية الفصحى السليمة (بدون أسطر فارغة أو نقاط متفرقة) تبدأ بـ "تعلن [اسم الجهة بالكامل مع بياناتها وعنوانها وروابطها] عن..." وتضم كل تفاصيل العملية المذكورة في الصورة دون حذف أي معلومة (تاريخ الجلسة، الساعة، جلسة الاستفسارات، ثمن الكراسة والضرائب/الطوابع إن وجدت، التأمين الابتدائي والنهائي، مكان شراء الكراسة وتقديم العطاءات، الفئة/التصنيف المطلوب، الفاتورة الإلكترونية، والقانون الحاكم).
 4. دقة الأرقام والتواريخ:
    - حوّل جميع الأرقام الهندية (١٢٣) إلى أرقام إنجليزية قياسية (123) مع فواصل الآلاف للمبالغ (مثل: 34,200 جنيه، 1,500,000 جنيه).
@@ -49,22 +65,38 @@ EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخرا
    - انتبه للفرق بين الرقمين ٢ و ٣ في الخطوط الصغيرة.
 5. عدم التأليف: لا تضف أي معلومة غير موجودة في الصورة، ولا تحذف أي شرط مذكور في التذييل أو الجداول.
 
-املأ حقول قالب الاستيراد حسب أسمائها ووصفها في JSON Schema. ضع العنوان والوصف العربيين في Title (Arabic) وDescription (Arabic)، وترجم الحقول الإنجليزية بأمانة. اكتب Deadline كتاريخ YYYY-MM-DD حتى لو ظهر التاريخ في الوصف بشرطات مائلة. اكتب مبلغ التأمين المؤقت كرقم مستقل عن العملة. اترك كل معلومة غير مذكورة أو غير مقروءة بقيمة null، وحافظ على الشروط المنشورة في الوصف."""
+املأ حقول قالب الاستيراد حسب وصف JSON Schema في نفس الطلب. ضع العنوان والوصف العربيين في Title (Arabic) وDescription (Arabic)، وترجم الحقول الإنجليزية بأمانة. استنتج نوع الجهة وطريقة التقديم من الإعلان إذا كانت واضحة. اكتب Deadline كتاريخ YYYY-MM-DD، وميّز بين Fixed Date وUpcoming وDate Not Announced. اكتب التأمين الابتدائي للعملية المؤهلة كرقم مستقل عن العملة، وسجّل ثمن الكراسة في Custom Fields. العملة الافتراضية EGP للمناقصات المصرية عند وجود مبلغ تأمين لم تُذكر عملته. اكتب Arabic كلغة افتراضية وEG كرمز الدولة للجهة المصرية. اترك الحقول النصية المجهولة نصًا فارغًا باستثناء Eligible Applicant Category وSectors الإلزاميين، ومبلغ التأمين غير المذكور null. لا تستنتج روابط أو مبالغ أو تواريخ غائبة أو غير مقروءة. أسماء وروابط ملفات المصدر يضيفها التطبيق."""
+
+EXTRACTION_PROMPT += "\n\n" + "\n\n".join((APPLICANT_ELIGIBILITY_PROMPT, SECTOR_PROMPT, DESCRIPTION_PROMPT))
+
+OPPORTUNITY_SCHEMA = import_schema()
+OPPORTUNITY_SCHEMA["properties"]["opportunity_type"] = {
+    "type": "string",
+    "enum": list(INCLUDED_TYPES),
+    "description": "Internal classification based on the stated type of this eligible process.",
+}
+OPPORTUNITY_SCHEMA["properties"][DESCRIPTION_FIELDS_KEY] = DESCRIPTION_FIELDS_SCHEMA
+OPPORTUNITY_SCHEMA["required"].extend(("opportunity_type", DESCRIPTION_FIELDS_KEY))
 
 EXTRACTION_SCHEMA = {
     "type": "object",
     "properties": {
         "entity_name": {
             "type": "string",
-            "description": "اسم الجهة المعلنة المشتركة، أو سلسلة فارغة إذا لم تظهر جهة مشتركة مقروءة.",
+            "description": "اسم الجهة المعلنة المشتركة بالعربية، أو سلسلة فارغة إذا لم تظهر جهة مشتركة مقروءة.",
+        },
+        SHARED_DESCRIPTION_FIELDS_KEY: {
+            **DESCRIPTION_FIELDS_SCHEMA,
+            "description": "Bilingual description fields proven to apply to all eligible operations. Use an empty list if none.",
+            "minItems": 0,
         },
         "opportunities": {
             "type": "array",
-            "description": "كل عملية مقروءة في الصورة بالترتيب. مصفوفة فارغة إذا لم تظهر أي عملية مقروءة.",
-            "items": import_schema(),
+            "description": "المناقصات والممارسات المقروءة فقط بالترتيب. اترك المصفوفة فارغة إذا لم تظهر عملية مؤهلة.",
+            "items": OPPORTUNITY_SCHEMA,
         },
     },
-    "required": ["entity_name", "opportunities"],
+    "required": ["entity_name", SHARED_DESCRIPTION_FIELDS_KEY, "opportunities"],
     "additionalProperties": False,
 }
 
@@ -75,6 +107,12 @@ class ScanError(Exception):
 
 class StopScan(ScanError):
     pass
+
+
+class IncompleteResponse(ScanError):
+    def __init__(self, message, *, truncated=False):
+        super().__init__(message)
+        self.truncated = truncated
 
 
 class TemporaryProviderError(ScanError):
@@ -98,18 +136,31 @@ PROVIDERS = {
 }
 
 
-def request_ocr(session, provider, url, headers, body, *, model=None):
+def request_ocr(session, provider, url, headers, body, *, model=None, read_timeout=OCR_READ_TIMEOUT_SECONDS):
     label = PROVIDERS[provider].label
+    model = model or PROVIDERS[provider].model
+    target = f"{label} · {model}" if model else label
+    started = monotonic()
     try:
-        with session.post(url, headers=headers, json=body, timeout=(5, 55), allow_redirects=False) as response:
+        with session.post(
+            url, headers=headers, json=body, timeout=(OCR_CONNECT_TIMEOUT_SECONDS, read_timeout), allow_redirects=False,
+        ) as response:
             status = response.status_code
             retry_after = response.headers.get("Retry-After")
             try:
                 payload = response.json()
             except ValueError:
                 payload = {}
-    except requests.RequestException:
-        raise TemporaryProviderError(f"الاتصال بـ {label} اتعطّل أو انتهت مهلته.") from None
+    except requests.RequestException as error:
+        logger.warning("OCR transport failure provider=%s model=%s type=%s elapsed=%.1fs",
+                       provider, model, type(error).__name__, monotonic() - started)
+        if isinstance(error, requests.ConnectTimeout):
+            message = f"اتصال السيرفر بـ {target} ما اتفتحش خلال {OCR_CONNECT_TIMEOUT_SECONDS} ثواني."
+        elif isinstance(error, requests.ReadTimeout) or isinstance(error.__context__, ReadTimeoutError):
+            message = f"{target} تأخر في الرد على فحص الصورة وانتهت مهلة الانتظار ({read_timeout} ثانية)."
+        else:
+            message = f"الاتصال بين السيرفر و{target} اتقطع أثناء طلب فحص الصورة."
+        raise TemporaryProviderError(message) from None
 
     if not isinstance(payload, dict):
         raise ScanError(f"{label} رجّع استجابة غير متوقعة.")
@@ -125,27 +176,47 @@ def request_ocr(session, provider, url, headers, body, *, model=None):
         raise StopScan(f"{label} رفض المفتاح. {hint}")
     if status == 429 or error.get("status") == "RESOURCE_EXHAUSTED":
         if provider == "openrouter" and (error.get("metadata") or {}).get("provider_name"):
-            raise StopScan("الموديل المجاني على OpenRouter عليه ضغط مؤقت. جرّب بعد شوية.")
-        raise StopScan(f"وصلت للحد المسموح للطلبات في {label} أو الخدمة عليها ضغط. جرّب بعد شوية.")
+            message = "الموديل المجاني على OpenRouter عليه ضغط مؤقت (HTTP 429)."
+        else:
+            message = f"وصلت للحد المسموح للطلبات في {label} (HTTP 429)."
+        delay = provider_retry_delay(retry_after, error)
+        if 0 < delay <= MAX_PROVIDER_RETRY_SECONDS:
+            raise TemporaryProviderError(message, delay)
+        raise StopScan(f"{message} جرّب بعد شوية أو استخدم مزوّد بديل.")
     if status == 402:
         raise StopScan(f"{label} طلب رصيد أو تفعيل الفوترة.")
-    model = model or PROVIDERS[provider].model
     if status == 404 and model:
         raise StopScan(f"الموديل {model} مش متاح حاليًا على {label}.")
     if status in {408, 500, 502, 503, 504}:
-        target = model or label
-        delay = 0
-        if retry_after:
-            try:
-                delay = int(retry_after) if retry_after.isdecimal() else (
-                    parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)
-                ).total_seconds()
-            except (ValueError, TypeError, OverflowError):
-                pass
-        raise TemporaryProviderError(f"{label} رجّع عطلًا مؤقتًا عند فحص الصورة في {target} (HTTP {status}).", max(0, delay))
+        logger.warning("OCR upstream failure provider=%s model=%s status=%s elapsed=%.1fs",
+                       provider, model, status, monotonic() - started)
+        raise TemporaryProviderError(
+            f"{target} رجّع عطلًا مؤقتًا عند فحص الصورة (HTTP {status}).",
+            provider_retry_delay(retry_after, error),
+        )
     if status != 200 or raw_error:
         raise ScanError(f"{label} مقدرش يعالج الصورة (HTTP {status}).")
     return payload
+
+
+def provider_retry_delay(retry_after, error):
+    if retry_after:
+        try:
+            delay = int(retry_after) if retry_after.isdecimal() else (
+                parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)
+            ).total_seconds()
+            return max(0, delay)
+        except (ValueError, TypeError, OverflowError):
+            pass
+    for detail in error.get("details") or []:
+        if isinstance(detail, dict) and detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
+            duration = detail.get("retryDelay", "")
+            if isinstance(duration, str) and duration.endswith("s"):
+                try:
+                    return max(0, float(duration[:-1]))
+                except ValueError:
+                    pass
+    return 0
 
 
 def recognize_vision(session, api_key, image):
@@ -171,7 +242,7 @@ def recognize_vision(session, api_key, image):
 def gemini_text(session, api_key, model, body):
     payload = request_ocr(
         session, "gemini", f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        {"X-Goog-Api-Key": api_key}, body, model=model,
+        {"X-Goog-Api-Key": api_key}, body, model=model, read_timeout=GEMINI_READ_TIMEOUT_SECONDS,
     )
     candidates = payload.get("candidates") or []
     if not candidates:
@@ -179,6 +250,8 @@ def gemini_text(session, api_key, model, body):
             raise ScanError("Gemini وقف معالجة الصورة.")
         raise ScanError("Gemini رجّع استجابة غير متوقعة.")
     result = candidates[0]
+    if result.get("finishReason") == "MAX_TOKENS":
+        raise IncompleteResponse("Gemini وقف قبل ما يكمل الرد بسبب حد طول الإخراج.", truncated=True)
     if result.get("finishReason") not in {None, "STOP"}:
         raise ScanError("Gemini مقدرش يكمل قراءة الصورة.")
     parts = result.get("content", {}).get("parts", [])
@@ -199,69 +272,150 @@ def extract_opportunities(session, api_key, image, mime_type, *, provider="gemin
     if mime_type not in MODEL_IMAGE_TYPES:
         raise ScanError(f"صيغة الصورة مش مدعومة مع {PROVIDERS[provider].label}.")
     encoded = base64.b64encode(image).decode("ascii")
-    if provider == "openrouter":
-        text = openrouter_image_text(session, api_key, encoded, mime_type, structured=True)
-        model = OPENROUTER_MODEL
-    else:
-        text, model = gemini_opportunities_text(session, api_key, encoded, mime_type, model, model_fallback)
+    retry_tokens = 16384
+    partial = None
+    for attempt in range(2):
+        try:
+            if provider == "openrouter":
+                text = openrouter_image_text(
+                    session, api_key, encoded, mime_type, structured=True,
+                    retry=bool(attempt), max_tokens=retry_tokens,
+                )
+                model = OPENROUTER_MODEL
+            else:
+                text = gemini_opportunities_text(
+                    session, api_key, encoded, mime_type, model,
+                    retry=bool(attempt), max_tokens=retry_tokens,
+                )
+            result = parse_opportunities(text, provider, model)
+        except IncompleteResponse as error:
+            if attempt:
+                if partial:
+                    return partial
+                raise
+            if error.truncated:
+                retry_tokens = 24576
+            sleep(IMAGE_PAUSE_SECONDS)
+        except TemporaryProviderError as error:
+            if partial:
+                return partial
+            if attempt or not model_fallback or error.retry_after > MAX_PROVIDER_RETRY_SECONDS:
+                raise
+            sleep(max(2, error.retry_after))
+            if provider == "gemini" and model == GEMINI_STRUCTURED_MODEL:
+                model = GEMINI_MODEL
+        except ScanError:
+            if partial:
+                return partial
+            raise
+        else:
+            if attempt:
+                if partial:
+                    recovered = len(result["opportunities"])
+                    previous = len(partial["opportunities"])
+                    if recovered <= previous or recovered < previous + len(partial["issues"]) and not result["issues"]:
+                        return partial
+                return result
+            if not result["issues"]:
+                return result
+            partial = result
+            sleep(IMAGE_PAUSE_SECONDS)
+
+
+def parse_opportunities(text, provider, model):
+    label = PROVIDERS[provider].label
     try:
         result = json.loads(text)
         entity = result["entity_name"]
         operations = result["opportunities"]
-        if not isinstance(entity, str) or not isinstance(operations, list):
+        shared_description_fields = result.get(SHARED_DESCRIPTION_FIELDS_KEY, [])
+        if not isinstance(entity, str) or not isinstance(operations, list) or not isinstance(shared_description_fields, list):
             raise ValueError
-        opportunities = []
-        for index, operation in enumerate(operations, 1):
-            if not isinstance(operation, dict):
-                raise ValueError
-            row = normalize_import_row(operation)
-            if not row[REQUIRED_TITLE]:
-                raise ValueError
-            title = " ".join((row["Title (Arabic)"] or row[REQUIRED_TITLE]).split())
-            description = " ".join((row["Description (Arabic)"] or row["Description"] or "").split())
-            opportunities.append({
-                "title": title,
-                "description": description,
-                "cell_text": f"{index}. {title}:\n{description}" if description else f"{index}. {title}",
-                "import_row": row,
-            })
     except (ValueError, KeyError, TypeError):
-        raise ScanError(f"{PROVIDERS[provider].label} مرجّعش بيانات منظّمة صالحة للصورة دي.") from None
-    return {"entity_name": entity.strip(), "opportunities": opportunities, "ocr_model": model}
+        raise IncompleteResponse(f"{label} مرجّعش JSON صالح للصورة دي.") from None
+
+    opportunities, issues = [], []
+    for index, operation in enumerate(operations, 1):
+        try:
+            item = prepare_opportunity(operation, entity.strip(), shared_description_fields, len(opportunities) + 1)
+        except IncompleteResponse as error:
+            issues.append(f"العملية {index}: {error}")
+        else:
+            if item:
+                opportunities.append(item)
+    if issues and not opportunities:
+        raise IncompleteResponse(f"{label} مرجّعش عمليات كاملة. {' '.join(issues)}")
+    return {"entity_name": entity.strip(), "opportunities": opportunities, "ocr_model": model, "issues": issues}
 
 
-def gemini_opportunities_text(session, api_key, image, mime_type, model, model_fallback):
+def prepare_opportunity(operation, entity, shared_description_fields, index):
+    if not isinstance(operation, dict):
+        raise IncompleteResponse("البيانات مش بصيغة عملية منظّمة.")
+    if operation.get("opportunity_type") not in INCLUDED_TYPES or not is_in_scope_row(operation):
+        return None
+    if entity and not operation.get("Organization (Arabic)"):
+        operation = {**operation, "Organization (Arabic)": entity}
+    row = normalize_import_row(operation)
+    if not row[REQUIRED_TITLE]:
+        raise IncompleteResponse("العنوان المطلوب للتصدير ناقص.")
+    if not row[APPLICANT_CATEGORY_COLUMN]:
+        raise IncompleteResponse("تصنيف المتقدمين ناقص أو شروط الإعلان خارج الفئات المعتمدة (Company، Individual، Ngo).")
+    if not row[SECTOR_COLUMN]:
+        raise IncompleteResponse("تصنيف القطاع ناقص أو غير معتمد.")
+    description_fields = operation.get(DESCRIPTION_FIELDS_KEY)
+    if not isinstance(description_fields, list) or not description_fields:
+        raise IncompleteResponse("حقول الوصف المطلوبة للتصدير ناقصة.")
+    export_ar, export_en = format_export_descriptions([*shared_description_fields, *description_fields])
+    if not export_ar or not export_en:
+        raise IncompleteResponse("الوصف المنظّم بالعربي والإنجليزي ناقص.")
+    title = " ".join((row["Title (Arabic)"] or row[REQUIRED_TITLE]).split())
+    description = " ".join((row["Description (Arabic)"] or row["Description"] or "").split())
+    row["Description (Arabic)"] = export_ar
+    row["Description"] = export_en
+    if not is_in_scope_row(row):
+        return None
+    return {
+        "title": title,
+        "description": description,
+        "cell_text": f"{index}. {title}:\n{description}" if description else f"{index}. {title}",
+        "import_row": row,
+    }
+
+
+def structured_instruction(retry):
+    instruction = "استخرج المناقصات والممارسات المؤهلة فقط من صورة الإعلان المرفقة."
+    if retry:
+        instruction += (
+            " أعد القراءة. رجّع JSON مكتملًا وقطاعًا معتمدًا وقيمتين عربية وإنجليزية لكل حقل وصف موجود."
+            " صنّف المتقدمين حسب شروط الإعلان، وسيب التصنيف فارغًا لو الإعلان قصر التقديم على فئات خارج القائمة."
+        )
+    return instruction
+
+
+def gemini_opportunities_text(session, api_key, image, mime_type, model, *, retry=False, max_tokens=16384):
     body = {
         "systemInstruction": {"parts": [{"text": EXTRACTION_PROMPT}]},
         "contents": [{"parts": [
             {"inlineData": {"mimeType": mime_type, "data": image}},
-            {"text": "استخرج جميع العمليات من صورة الإعلان المرفقة بدقة حسب التعليمات."},
+            {"text": structured_instruction(retry)},
         ]}],
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseJsonSchema": EXTRACTION_SCHEMA,
             "temperature": 0.0,
-            "maxOutputTokens": 16384,
+            "maxOutputTokens": max_tokens,
         },
     }
-    try:
-        text = gemini_text(session, api_key, model, body)
-    except TemporaryProviderError:
-        if not model_fallback or model != GEMINI_STRUCTURED_MODEL:
-            raise
-        sleep(IMAGE_PAUSE_SECONDS)
-        model = GEMINI_MODEL
-        text = gemini_text(session, api_key, model, body)
-    return text, model
+    return gemini_text(session, api_key, model, body)
 
 
-def openrouter_image_text(session, api_key, image, mime_type, *, structured=False):
+def openrouter_image_text(session, api_key, image, mime_type, *, structured=False, retry=False, max_tokens=None):
     messages = [{"role": "user", "content": [
-        {"type": "text", "text": EXTRACTION_PROMPT if structured else TRANSCRIPTION_PROMPT},
+        {"type": "text", "text": EXTRACTION_PROMPT + "\n\n" + structured_instruction(retry) if structured else TRANSCRIPTION_PROMPT},
         {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image}"}},
     ]}]
     body = {
-        "model": OPENROUTER_MODEL, "max_tokens": 16384 if structured else 8192,
+        "model": OPENROUTER_MODEL, "max_tokens": max_tokens or (16384 if structured else 8192),
         "reasoning": {"enabled": False}, "messages": messages,
     }
     if structured:
@@ -278,6 +432,8 @@ def openrouter_image_text(session, api_key, image, mime_type, *, structured=Fals
     if not choices:
         raise ScanError("OpenRouter رجّع استجابة غير متوقعة.")
     result = choices[0]
+    if result.get("finish_reason") == "length":
+        raise IncompleteResponse("OpenRouter وقف قبل ما يكمل الرد بسبب حد طول الإخراج.", truncated=True)
     if result.get("error") or result.get("finish_reason") not in {None, "stop"}:
         raise ScanError("موديل OpenRouter مقدرش يكمل قراءة الصورة.")
     message = result.get("message") or {}
@@ -289,12 +445,18 @@ def openrouter_image_text(session, api_key, image, mime_type, *, structured=Fals
     return text.strip()
 
 
-def recognize(session, provider, api_key, image, mime_type):
+def recognize(session, provider, api_key, image, mime_type, *, retry_transient=False):
     encoded = base64.b64encode(image).decode("ascii")
     if provider == "google_cloud_vision":
         return recognize_vision(session, api_key, encoded)
     if mime_type not in MODEL_IMAGE_TYPES:
         raise ScanError(f"صيغة الصورة مش مدعومة مع {PROVIDERS[provider].label}.")
     adapter = recognize_gemini if provider == "gemini" else openrouter_image_text
-    text = adapter(session, api_key, encoded, mime_type)
+    try:
+        text = adapter(session, api_key, encoded, mime_type)
+    except TemporaryProviderError as error:
+        if not retry_transient or error.retry_after > MAX_PROVIDER_RETRY_SECONDS:
+            raise
+        sleep(max(2, error.retry_after))
+        text = adapter(session, api_key, encoded, mime_type)
     return "" if text == NO_TEXT else text

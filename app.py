@@ -5,21 +5,32 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from flask import Flask, Response, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file
 from waitress import serve
 
+from applicant_eligibility import APPLICANT_CATEGORY_COLUMN
 from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS
+from scan_jobs import ScanJobs
 from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, scan
+from tender_excel import build_tender_workbook
 from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
+from tender_scope import is_in_scope_row
+from tender_sectors import SECTOR_COLUMN
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 8192
 REPORT_LIMIT = 16 * 1024 * 1024
 MAX_FALLBACKS = 3
+SCAN_HEARTBEAT_SECONDS = 10
+scan_jobs = ScanJobs()
 PROJECT_FILES = (
-    "app.py", "scanner.py", "ocr.py", "tender_import.py", "requirements.txt", "README.md",
+    "app.py", "scanner.py", "scan_jobs.py", "ocr.py", "tender_import.py", "tender_excel.py", "tender_scope.py",
+    "organization_reference.py", "organization_reference.json",
+    "applicant_eligibility.py", "tender_sectors.py", "tender_description.py", "requirements.txt", "README.md",
     "templates/index.html", "static/app.css", "static/app.js",
 )
 
@@ -54,85 +65,195 @@ def json_download(data, filename):
 
 @app.get("/opportunity-import-template.json")
 def download_import_template():
-    return json_download([dict.fromkeys(IMPORT_COLUMNS)], "opportunity-import-tender-v1.7.0-template.json")
+    return json_download([dict.fromkeys(IMPORT_COLUMNS, "")], "opportunity-import-tender-v1.7.0-template.json")
+
+
+def read_export_payload():
+    request.max_content_length = REPORT_LIMIT
+    request.max_form_memory_size = REPORT_LIMIT
+    try:
+        return json.loads(request.form.get("report", ""))
+    except (ValueError, RecursionError):
+        raise ValueError("النتائج مش بصيغة JSON صالحة.") from None
+
+
+def import_rows(records):
+    if not isinstance(records, list):
+        raise ValueError("تنزيل Excel متاح لنتائج الاستخراج المنظّم.")
+    rows = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("ملف الاستيراد فيه عملية بصيغة غير صالحة.")
+        # The scanner has already applied the default for an unstated currency.
+        row = normalize_import_row(record, default_bond_currency="Bid Bond Currency" not in record)
+        if not row[REQUIRED_TITLE]:
+            raise ValueError("عنوان المناقصة مطلوب لكل عملية.")
+        if is_in_scope_row(row):
+            if not row[APPLICANT_CATEGORY_COLUMN]:
+                raise ValueError(f"راجع تصنيف المتقدمين في الصف {len(rows) + 2}. القيم المعتمدة Company أو Individual أو Ngo.")
+            if not row[SECTOR_COLUMN]:
+                raise ValueError(f"تصنيف قطاع معتمد مطلوب في الصف {len(rows) + 2}. اعمل الفحص تاني لو النتيجة قديمة.")
+            rows.append(row)
+    return rows
 
 
 @app.post("/results.json")
 def download_results():
-    request.max_content_length = REPORT_LIMIT
-    request.max_form_memory_size = REPORT_LIMIT
     try:
-        report = json.loads(request.form.get("report", ""))
-    except (ValueError, RecursionError):
-        return {"error": "النتائج مش بصيغة JSON صالحة."}, 400
+        report = read_export_payload()
+        if isinstance(report, list):
+            report = import_rows(report)
+    except ValueError as error:
+        return {"error": str(error)}, 400
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
     if isinstance(report, list):
-        rows = []
-        for record in report:
-            if not isinstance(record, dict):
-                return {"error": "ملف الاستيراد فيه عملية بصيغة غير صالحة."}, 400
-            row = normalize_import_row(record)
-            if not row[REQUIRED_TITLE]:
-                return {"error": "عنوان المناقصة مطلوب لكل عملية."}, 400
-            rows.append(row)
-        return json_download(rows, f"opportunity-import-tender-{timestamp}.json")
+        return json_download(report, f"opportunity-import-tender-{timestamp}.json")
     if not isinstance(report, dict) or not isinstance(report.get("results"), list):
         return {"error": "ملف النتائج ناقص."}, 400
     return json_download(report, f"hot-information-tenders-{timestamp}.json")
 
 
-@app.post("/api/scan")
-def start_scan():
-    data = request.get_json(silent=True)
+@app.post("/results.xlsx")
+def download_excel():
+    try:
+        rows = import_rows(read_export_payload())
+    except ValueError as error:
+        return {"error": str(error)}, 400
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    response = send_file(
+        build_tender_workbook(rows),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=f"opportunity-import-tender-{timestamp}.xlsx",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def stream_scan(events):
+    pending = Queue(maxsize=1)
+    cancelled = Event()
+    end = object()
+
+    def enqueue(item):
+        while not cancelled.is_set():
+            try:
+                pending.put(item, timeout=1)
+                return True
+            except Full:
+                continue
+        return False
+
+    def produce():
+        try:
+            for event in events:
+                if not enqueue(json.dumps(event, ensure_ascii=False) + "\n"):
+                    return
+        except Exception as error:
+            app.logger.error("Scan failed (%s)", type(error).__name__)
+            enqueue(json.dumps({"type": "fatal", "message": "حصل خطأ أثناء الفحص."}, ensure_ascii=False) + "\n")
+        finally:
+            try:
+                events.close()
+            finally:
+                enqueue(end)
+
+    Thread(target=produce, daemon=True).start()
+    try:
+        while True:
+            try:
+                item = pending.get(timeout=SCAN_HEARTBEAT_SECONDS)
+            except Empty:
+                yield "\n"
+                continue
+            if item is end:
+                break
+            yield item
+    finally:
+        cancelled.set()
+
+
+def scan_events(data):
     if not isinstance(data, dict):
-        return {"error": "بيانات الطلب مش صالحة."}, 400
+        raise ValueError("بيانات الطلب مش صالحة.")
     mode = data.get("mode", "raw")
     if mode not in ("raw", "structured"):
-        return {"error": "اختار وضع الفحص من القائمة."}, 400
+        raise ValueError("اختار وضع الفحص من القائمة.")
     fallbacks = data.get("fallbacks", [])
     if not isinstance(fallbacks, list) or len(fallbacks) > MAX_FALLBACKS:
-        return {"error": f"تقدر تضيف لحد {MAX_FALLBACKS} بدائل."}, 400
+        raise ValueError(f"تقدر تضيف لحد {MAX_FALLBACKS} بدائل.")
 
     credentials = []
     used_keys = set()
     for index, entry in enumerate([data, *fallbacks]):
         if not isinstance(entry, dict):
-            return {"error": "بيانات المزوّد البديل مش صالحة."}, 400
+            raise ValueError("بيانات المزوّد البديل مش صالحة.")
         provider = entry.get("provider", "google_cloud_vision" if index == 0 else None)
         if not isinstance(provider, str) or provider not in PROVIDERS:
-            return {"error": "اختار مزوّد API من القائمة."}, 400
+            raise ValueError("اختار مزوّد API من القائمة.")
         if mode == "structured" and provider not in STRUCTURED_PROVIDERS:
-            return {"error": "استخدم Gemini أو OpenRouter للاستخراج المنظّم."}, 400
+            raise ValueError("استخدم Gemini أو OpenRouter للاستخراج المنظّم.")
         key = entry.get("api_key")
         if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,512}", key.strip()):
-            return {"error": f"اكتب مفتاح API صالح لـ {PROVIDERS[provider].label}."}, 400
+            raise ValueError(f"اكتب مفتاح API صالح لـ {PROVIDERS[provider].label}.")
         key = key.strip()
         if key in used_keys:
-            return {"error": "كل مفتاح API يتضاف مرة واحدة."}, 400
+            raise ValueError("كل مفتاح API يتضاف مرة واحدة.")
         credentials.append((provider, key))
         used_keys.add(key)
 
     start_page = data.get("start_page")
     page_count = data.get("page_count")
     if type(start_page) is not int or not 1 <= start_page <= MAX_START_PAGE:
-        return {"error": f"رقم البداية لازم يكون من 1 لحد {MAX_START_PAGE}."}, 400
+        raise ValueError(f"رقم البداية لازم يكون من 1 لحد {MAX_START_PAGE}.")
     if type(page_count) is not int or not 1 <= page_count <= MAX_PAGES:
-        return {"error": f"عدد الصفحات لازم يكون من 1 لحد {MAX_PAGES}."}, 400
+        raise ValueError(f"عدد الصفحات لازم يكون من 1 لحد {MAX_PAGES}.")
 
-    def events():
-        try:
-            provider, key = credentials[0]
-            for event in scan(key, start_page, page_count, provider, mode, credentials[1:]):
-                yield json.dumps(event, ensure_ascii=False) + "\n"
-        except Exception as error:
-            app.logger.error("Scan failed (%s)", type(error).__name__)
-            yield json.dumps({"type": "fatal", "message": "حصل خطأ أثناء الفحص."}, ensure_ascii=False) + "\n"
+    provider, key = credentials[0]
+    return scan(key, start_page, page_count, provider, mode, credentials[1:])
 
-    return Response(events(), content_type="application/x-ndjson; charset=utf-8", headers={
+
+@app.post("/api/scan")
+def start_scan():
+    try:
+        events = scan_events(request.get_json(silent=True))
+    except ValueError as error:
+        return {"error": str(error)}, 400
+    return Response(stream_scan(events), content_type="application/x-ndjson; charset=utf-8", headers={
         "Cache-Control": "no-store, no-transform",
         "X-Accel-Buffering": "no",
         "X-Content-Type-Options": "nosniff",
     })
+
+
+def scan_job_response(payload, status=200):
+    response = jsonify(payload)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/scan-jobs/<job_id>", methods=("GET", "POST"))
+def scan_job(job_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        return scan_job_response({"error": "معرّف الفحص مش صالح."}, 404)
+    if request.method == "POST":
+        try:
+            events = scan_events(request.get_json(silent=True))
+        except ValueError as error:
+            return scan_job_response({"error": str(error)}, 400)
+        if not scan_jobs.start(job_id, events):
+            return scan_job_response({"error": "خدمة الفحص مشغولة حاليًا. جرّب بعد شوية."}, 503)
+        return scan_job_response({"accepted": True}, 202)
+
+    after = request.args.get("after", "0")
+    if not re.fullmatch(r"[0-9]{1,8}", after):
+        return scan_job_response({"error": "مؤشر متابعة الفحص مش صالح."}, 400)
+    snapshot = scan_jobs.snapshot(job_id, int(after))
+    if snapshot is None:
+        return scan_job_response({"error": "الفحص السابق مش متاح. ابدأ فحص جديد."}, 404)
+    return scan_job_response(snapshot)
 
 
 if __name__ == "__main__":

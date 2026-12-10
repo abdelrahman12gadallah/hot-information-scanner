@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#091513">
   <title>فاحص المناقصات | Hot Information</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=7) }}">
-  <script defer src="{{ url_for('static', filename='app.js', v=7) }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=12) }}">
+  <script defer src="{{ url_for('static', filename='app.js', v=14) }}"></script>
 </head>
 <body>
   <header class="site-header">
@@ -27,7 +27,7 @@
         <span aria-hidden="true">↗</span>
       </a>
       <h1 id="page-title">فحص صور <span>المناقصات</span></h1>
-      <p>استخرج كل عملية من صور الإعلانات وانسخها لـ Excel أو نزّل النتائج في ملف <bdi>JSON</bdi>.</p>
+      <p>استخرج المناقصات والممارسات من صور الإعلانات ونزّل النتائج بصيغة Excel أو <bdi>JSON</bdi>.</p>
     </section>
 
     <div class="workspace">
@@ -102,12 +102,13 @@
           <form class="export-actions" id="export-form" method="post" enctype="multipart/form-data" action="{{ url_for('download_results') }}">
             <input id="export-report" type="hidden" name="report">
             <button class="download" id="download-results" type="submit" disabled>تنزيل <bdi>JSON</bdi> <span aria-hidden="true">↓</span></button>
+            <button class="download" id="download-excel" type="submit" formaction="{{ url_for('download_excel') }}" disabled>تنزيل <bdi>Excel</bdi> <span aria-hidden="true">↓</span></button>
             <button class="download" id="view-json" type="button" aria-controls="json-preview" aria-expanded="false" disabled>عرض <bdi>JSON</bdi></button>
           </form>
         </div>
 
         <dl class="stats">
-          <div><dt>الإعلانات المكتشفة</dt><dd id="article-count">٠</dd></div>
+          <div><dt>الإعلانات المؤهلة</dt><dd id="article-count">٠</dd></div>
           <div><dt id="success-label">عمليات مستخرجة</dt><dd id="success-count">٠</dd></div>
           <div><dt>أخطاء الفحص</dt><dd id="error-count">٠</dd></div>
         </dl>
@@ -116,6 +117,16 @@
           <progress id="progress-bar" max="1" aria-label="الإعلانات اللي بدأ فحصها"></progress>
         </div>
         <p class="notice" id="scan-status" role="status" hidden></p>
+        <button class="download" id="resume-scan" type="button" hidden>متابعة الفحص</button>
+        <details id="applicant-summary" class="result applicant-summary" hidden>
+          <summary>ملخص فئات المتقدمين</summary>
+          <table aria-label="عدد الصفوف حسب فئات المتقدمين">
+            <thead>
+              <tr><th scope="col">فئات المتقدمين</th><th scope="col">عدد الصفوف</th></tr>
+            </thead>
+            <tbody id="applicant-summary-rows"></tbody>
+          </table>
+        </details>
         <div class="json-preview" id="json-preview" hidden>
           <label for="json-text">محتوى ملف <bdi>JSON</bdi></label>
           <div class="copy-controls">

@@ -7,10 +7,11 @@ import requests
 from bs4 import BeautifulSoup
 
 from ocr import (
-    GEMINI_STRUCTURED_MODEL, IMAGE_PAUSE_SECONDS, PROVIDERS, ScanError, StopScan,
+    GEMINI_STRUCTURED_MODEL, IMAGE_PAUSE_SECONDS, PROVIDERS, STRUCTURED_PROVIDERS, ScanError, StopScan,
     TemporaryProviderError, extract_opportunities, recognize,
 )
-from tender_import import AGGREGATOR_COLUMN, SOURCE_COLUMN
+from tender_import import with_image_source
+from tender_scope import MIXED, Listing, classify_listing, has_auction
 
 SOURCE = "https://hotinformation.news"
 CATEGORY_PATH = "/category/مناقصات/"
@@ -73,25 +74,42 @@ def category_page(session, url):
     data, url, _ = get_source(session, url, HTML_LIMIT)
     page = BeautifulSoup(data, "html.parser", from_encoding="utf-8")
     posts = {}
-    for anchor in page.select("#grid .entry-title a[href]"):
-        link = source_url(url, anchor["href"])
-        if link:
-            posts[link] = anchor.get_text(" ", strip=True)
-    if not posts:
+    cards = page.select("#grid .entry-title a[href]")
+    if not cards:
         raise ScanError("ملقيتش إعلانات في صفحة التصنيف.")
+    for anchor in cards:
+        link = source_url(url, anchor["href"])
+        if not link:
+            continue
+        title = anchor.get_text(" ", strip=True)
+        card = anchor.find_parent("article") or anchor.find_parent(class_="mg-blog-post-box")
+        summary = [node.get_text(" ", strip=True) for node in card.select("p, .entry-summary")] if card else []
+        scope = classify_listing(title, *summary)
+        slug = unquote(urlsplit(link).path).replace("-", " ")
+        if scope and (scope == MIXED or not has_auction(slug)):
+            posts[link] = Listing(title, scope)
     next_link = page.select_one(".pagination a.next[href], .nav-links a.next.page-numbers[href]")
     next_url = source_url(url, next_link["href"]) if next_link else None
-    if next_url and not unquote(urlsplit(next_url).path).startswith(CATEGORY_PATH + "page/"):
-        next_url = None
+    if next_url:
+        path = unquote(urlsplit(url).path).rstrip("/")
+        category_path = re.sub(r"/page/[0-9]+$", "", path)
+        if not re.fullmatch(re.escape(category_path) + r"/page/[0-9]+/?", unquote(urlsplit(next_url).path)):
+            next_url = None
     return posts, next_url
 
 
-def article_images(session, url):
+def article_images(session, url, scope):
     data, url, _ = get_source(session, url, HTML_LIMIT)
     page = BeautifulSoup(data, "html.parser", from_encoding="utf-8")
     root = page.select_one("main .mg-blog-post-box, main article.type-post")
     if not root:
         raise ScanError("ملقيتش محتوى الإعلان في صفحة المناقصة.")
+
+    headings = [node.get_text(" ", strip=True) for node in root.select("h1, .entry-title, p, td, th")]
+    if has_auction(*headings):
+        if classify_listing(*headings) != MIXED:
+            return [], None, None
+        scope = MIXED
 
     images = {}
     for image in root.select("img.single-featured-image, img.wp-post-image, .entry-content img, .wp-block-image img, img.alignnone, img.aligncenter"):
@@ -106,13 +124,14 @@ def article_images(session, url):
     if not images:
         raise ScanError("ملقيتش صورة إعلان في الصفحة.")
     date = page.select_one('meta[property="article:published_time"], meta[property="og:article:published_time"]')
-    return list(images), date.get("content") if date else None
+    return list(images), date.get("content") if date else None, scope
 
 
 class OCRChain:
     def __init__(self, credentials, structured):
         self.credentials = credentials
         self.structured = structured
+        self.supports_mixed = any(provider in STRUCTURED_PROVIDERS for provider, _ in credentials)
         self.active = 0
         self.blocked = set()
         self.retry_at = {}
@@ -125,8 +144,15 @@ class OCRChain:
     def ready(self, index):
         return index not in self.blocked and monotonic() >= self.retry_at.get(index, 0)
 
-    def read_image(self, session, image, mime_type):
+    def read_image(self, session, image, mime_type, *, mixed=False):
         order = [self.active, *[index for index in range(len(self.credentials)) if index != self.active]]
+        if mixed:
+            order = [index for index in order if self.credentials[index][0] in STRUCTURED_PROVIDERS]
+        available = [index for index in order if index not in self.blocked]
+        if available and not any(self.ready(index) for index in available):
+            remaining = min(self.retry_at[index] for index in available) - monotonic()
+            if 0 < remaining <= 10:
+                sleep(remaining)
         previous_error = None
         for index in order:
             if not self.ready(index):
@@ -141,15 +167,23 @@ class OCRChain:
                 }
                 sleep(IMAGE_PAUSE_SECONDS)
             try:
-                if self.structured:
-                    result = extract_opportunities(
+                if self.structured or mixed:
+                    extraction = extract_opportunities(
                         session, key, image, mime_type, provider=provider, model=self.models[index],
                         model_fallback=len(self.credentials) == 1,
                     )
-                    self.models[index] = result["ocr_model"]
-                    result["status"] = "ok" if result["opportunities"] else "no_opportunities"
+                    self.models[index] = extraction["ocr_model"]
+                    if self.structured:
+                        status = "partial" if extraction.get("issues") else "ok" if extraction["opportunities"] else "no_opportunities"
+                        result = dict(extraction, status=status)
+                    else:
+                        text = "\n\n".join(operation["cell_text"] for operation in extraction["opportunities"])
+                        issues = extraction.get("issues", [])
+                        result = {"text": text, "issues": issues, "status": "partial" if issues else "ok" if text else "no_text"}
                 else:
-                    text = recognize(session, provider, key, image, mime_type)
+                    text = recognize(session, provider, key, image, mime_type, retry_transient=len(self.credentials) == 1)
+                    if has_auction(text):
+                        raise ScanError("النص المستخرج شمل جزء مزايدة. استخدم الاستخراج المنظّم لفصل العمليات.")
                     result = {"text": text, "status": "ok" if text else "no_text"}
             except ScanError as error:
                 previous_error = self.errors[index] = error
@@ -170,7 +204,7 @@ class OCRChain:
         details = " / ".join(
             f"{index + 1}. {error}" for index, error in self.errors.items()
         )
-        if not any(self.ready(index) for index in order):
+        if not any(index not in self.blocked for index in order):
             raise StopScan(f"كل المزوّدين المضافين غير متاحين حاليًا. {details}".strip())
         raise ScanError(f"المزوّدون ما قدروش يكمّلوا فحص الصورة. {details}".strip())
 
@@ -213,37 +247,37 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
             sleep(0.25)
 
         yield {"type": "discovered", "pages": len(visited), "total": len(posts)}
-        for index, (article_url, title) in enumerate(posts.items(), 1):
+        for index, (article_url, listing) in enumerate(posts.items(), 1):
+            title = listing.title
             yield {"type": "progress", "current": index, "title": title}
             entry = {"title": title, "article_url": article_url, "published_at": None, "image_url": None}
             if not structured:
                 entry["text"] = None
             try:
-                images, entry["published_at"] = article_images(source, article_url)
+                images, entry["published_at"], scope = article_images(source, article_url, listing.scope)
             except StopScan as error:
                 yield {"type": "fatal", "message": str(error)}
                 return
             except ScanError as error:
                 yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
                 continue
+            if scope == MIXED and not chain.supports_mixed:
+                continue
 
             for image_url in images:
                 entry["image_url"] = image_url
+                cache_key = (image_url, not structured and scope == MIXED)
                 try:
-                    if image_url not in scanned_images:
+                    if cache_key not in scanned_images:
                         if previous_image:
                             sleep(IMAGE_PAUSE_SECONDS)
                         previous_image = True
                         image, _, mime_type = get_source(source, image_url, IMAGE_LIMIT, image=True)
-                        scanned_images[image_url] = yield from chain.read_image(ocr_session, image, mime_type)
-                    result = dict(entry, **scanned_images[image_url])
+                        scanned_images[cache_key] = yield from chain.read_image(ocr_session, image, mime_type, mixed=scope == MIXED)
+                    result = dict(entry, **scanned_images[cache_key])
                     if structured:
                         result["opportunities"] = [
-                            dict(opportunity, import_row={
-                                **opportunity["import_row"],
-                                SOURCE_COLUMN: image_url,
-                                AGGREGATOR_COLUMN: article_url,
-                            })
+                            dict(opportunity, import_row=with_image_source(opportunity["import_row"], image_url, article_url))
                             for opportunity in result["opportunities"]
                         ]
                     yield {"type": "result", "result": result}

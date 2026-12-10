@@ -17,6 +17,9 @@ const startingPage = document.querySelector("#start-page");
 const pageCount = document.querySelector("#page-count");
 const submit = document.querySelector("#submit-scan");
 const download = document.querySelector("#download-results");
+const downloadExcel = document.querySelector("#download-excel");
+const applicantSummary = document.querySelector("#applicant-summary");
+const applicantSummaryRows = document.querySelector("#applicant-summary-rows");
 const exportForm = document.querySelector("#export-form");
 const exportReport = document.querySelector("#export-report");
 const viewJson = document.querySelector("#view-json");
@@ -27,6 +30,7 @@ const copyStatus = document.querySelector("#copy-status");
 const progressBox = document.querySelector("#scan-progress");
 const progress = document.querySelector("#progress-bar");
 const status = document.querySelector("#scan-status");
+const resumeScan = document.querySelector("#resume-scan");
 const emptyState = document.querySelector("#empty-state");
 const list = document.querySelector("#result-list");
 const articleCount = document.querySelector("#article-count");
@@ -35,8 +39,11 @@ const successLabel = document.querySelector("#success-label");
 const errorCount = document.querySelector("#error-count");
 const number = new Intl.NumberFormat("ar-EG");
 const providerNames = Object.fromEntries([...providerInput.options].map(option => [option.value, option.textContent]));
-const statusLabels = {ok: "تم استخراج النص", no_text: "مفيش نص", no_opportunities: "مفيش عمليات مقروءة", error: "خطأ في الفحص"};
+const statusLabels = {ok: "تم استخراج النص", no_text: "مفيش نص", no_opportunities: "مفيش عمليات مقروءة", partial: "استخراج جزئي", error: "خطأ في الفحص"};
+const savedJobKey = "hot-information-scan-job";
+const retryableScanStatuses = new Set([408, 429, 500, 502, 503, 504]);
 let report;
+let scanJob;
 
 function selectedMode() {
   return modeField.hidden ? "raw" : modeInput.value;
@@ -145,12 +152,14 @@ function renderOpportunity(opportunity) {
 function addResult(result) {
   report.results.push(result);
   emptyState.hidden = true;
-  if (result.status === "ok") report.summary.extracted += 1;
-  if (result.status === "error") report.summary.errors += 1;
+  if (result.status === "ok" || result.status === "partial") report.summary.extracted += 1;
+  if (result.status === "error" || result.status === "partial") report.summary.errors += 1;
   if (result.status === "no_text") report.summary.no_text += 1;
   if (report.mode === "structured") {
     report.summary.opportunities += result.opportunities?.length ?? 0;
     if (result.status === "no_opportunities") report.summary.no_opportunities += 1;
+    downloadExcel.disabled = report.summary.opportunities === 0;
+    if (result.opportunities?.length) updateApplicantSummary(result.opportunities);
   }
   successCount.textContent = number.format(report.summary.opportunities ?? report.summary.extracted);
   errorCount.textContent = number.format(report.summary.errors);
@@ -159,13 +168,19 @@ function addResult(result) {
   const summary = document.createElement("summary");
   const label = document.createElement("span");
   details.className = "result";
-  details.open = result.status === "error";
+  details.open = result.status === "error" || result.status === "partial";
   summary.textContent = result.title + " ";
   label.textContent = result.opportunities?.length
-    ? `عدد العمليات ${number.format(result.opportunities.length)}`
+    ? `عدد العمليات ${number.format(result.opportunities.length)}${result.status === "partial" ? " · استخراج جزئي" : ""}`
     : statusLabels[result.status];
   summary.append(label);
   details.append(summary);
+
+  for (const issue of result.issues ?? []) {
+    const message = document.createElement("p");
+    message.textContent = issue;
+    details.append(message);
+  }
 
   if (result.ocr_route > 1 || (result.ocr_model && result.ocr_model !== report.ocr_model)) {
     const model = document.createElement("p");
@@ -196,6 +211,26 @@ function addResult(result) {
     details.append(link);
   }
   list.append(details);
+}
+
+function updateApplicantSummary(opportunities) {
+  const counts = report.summary.applicant_categories;
+  for (const opportunity of opportunities) {
+    const category = opportunity.import_row["Eligible Applicant Category"];
+    counts[category] = (counts[category] ?? 0) + 1;
+  }
+  applicantSummaryRows.replaceChildren();
+  for (const [category, count] of Object.entries(counts).sort(([left], [right]) => left.localeCompare(right))) {
+    const row = document.createElement("tr");
+    const label = document.createElement("td");
+    const total = document.createElement("td");
+    label.dir = "ltr";
+    label.textContent = category;
+    total.textContent = number.format(count);
+    row.append(label, total);
+    applicantSummaryRows.append(row);
+  }
+  applicantSummary.hidden = false;
 }
 
 function applyEvent(event) {
@@ -238,6 +273,8 @@ function applyEvent(event) {
         updateStatus(report.warnings.map(item => item.message).join(" "), true);
       } else if (report.summary.errors) {
         updateStatus("الفحص خلص. راجع تفاصيل الصور اللي حصل فيها خطأ.", true);
+      } else if (!report.summary.articles) {
+        updateStatus("مفيش مناقصات أو ممارسات مؤهلة في الصفحات المختارة.");
       } else {
         updateStatus("الفحص خلص. تقدر تنزّل ملف JSON.");
       }
@@ -252,7 +289,152 @@ showKey.addEventListener("click", () => {
   showKey.textContent = reveal ? "إخفاء" : "إظهار";
 });
 
-form.addEventListener("submit", async (event) => {
+function resetResults(mode) {
+  report = {
+    mode,
+    status: "running",
+    pages_scanned: 0,
+    summary: {articles: 0, extracted: 0, no_text: 0, errors: 0},
+    warnings: [],
+    results: [],
+  };
+  if (mode === "structured") Object.assign(report.summary, {
+    opportunities: 0, no_opportunities: 0, applicant_categories: {},
+  });
+  successLabel.textContent = mode === "structured" ? "عمليات مستخرجة" : "نصوص مستخرجة";
+  download.disabled = downloadExcel.disabled = viewJson.disabled = true;
+  exportReport.value = "";
+  jsonPreview.hidden = true;
+  applicantSummary.hidden = true;
+  applicantSummary.open = false;
+  applicantSummaryRows.replaceChildren();
+  viewJson.setAttribute("aria-expanded", "false");
+  jsonText.value = copyStatus.textContent = "";
+  list.replaceChildren();
+  emptyState.hidden = false;
+  articleCount.textContent = successCount.textContent = errorCount.textContent = number.format(0);
+  progress.removeAttribute("value");
+}
+
+function saveScanJob() {
+  try {
+    if (scanJob) {
+      sessionStorage.setItem(savedJobKey, JSON.stringify({id: scanJob.id, mode: report.mode}));
+    } else {
+      sessionStorage.removeItem(savedJobKey);
+    }
+  } catch {
+    // The active page can still follow its scan if browser storage is unavailable.
+  }
+}
+
+function restoreScan() {
+  let saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(savedJobKey));
+  } catch {
+    return;
+  }
+  if (!saved || typeof saved.id !== "string" || !/^[a-f0-9]{32}$/.test(saved.id)
+    || !["raw", "structured"].includes(saved.mode)) return;
+  resetResults(saved.mode);
+  scanJob = {id: saved.id, after: 0};
+  followScan();
+}
+
+class ScanRequestError extends Error {
+  constructor(message, statusCode = 0) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function delay(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+async function requestScan(body) {
+  const path = `/api/scan-jobs/${scanJob.id}`;
+  const url = body ? path : `${path}?after=${scanJob.after}`;
+  let lastError;
+  for (const pause of [0, 1000, 3000, 6000]) {
+    if (pause) {
+      updateStatus("الاتصال بخدمة الفحص انقطع مؤقتًا. جاري إعادة الاتصال…");
+      await delay(pause);
+    }
+    try {
+      const response = await fetch(url, {
+        method: body ? "POST" : "GET",
+        headers: body ? {"Content-Type": "application/json"} : {},
+        cache: "no-store",
+        signal: AbortSignal.timeout(12000),
+        body,
+      });
+      if (response.redirected || response.status === 401 || response.status === 403) {
+        throw new ScanRequestError("تعذّر الوصول للموقع. افتح رابط المعاينة من حسابك وحاول تتابع الفحص.", 401);
+      }
+      const data = response.headers.get("Content-Type")?.includes("application/json")
+        ? await response.json() : null;
+      if (!response.ok) {
+        const message = response.status === 404 ? "الفحص السابق مش متاح. ابدأ فحص جديد." : "خدمة الفحص مش متاحة مؤقتًا.";
+        throw new ScanRequestError(data?.error || message, response.status);
+      }
+      if (body ? data?.accepted !== true : !Array.isArray(data?.events) ||
+        data.next !== scanJob.after + data.events.length || typeof data.done !== "boolean") {
+        throw new ScanRequestError("خدمة الفحص رجّعت ردّ غير متوقع.");
+      }
+      if (pause) updateStatus("تم الاتصال. جاري متابعة الفحص…");
+      return data;
+    } catch (error) {
+      if (error instanceof ScanRequestError && error.statusCode && !retryableScanStatuses.has(error.statusCode)) {
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  if (lastError instanceof ScanRequestError) throw lastError;
+  throw new ScanRequestError("تعذّر متابعة الفحص. اضغط «متابعة الفحص» لإعادة الاتصال.");
+}
+
+async function followScan(body) {
+  submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = true;
+  resumeScan.hidden = true;
+  progressBox.hidden = false;
+  report.status = "running";
+  delete report.error;
+  updateStatus(body ? "جاري قراءة صفحات المناقصات…" : "جاري متابعة الفحص…");
+
+  try {
+    if (body) await requestScan(body);
+    while (true) {
+      const snapshot = await requestScan();
+      snapshot.events.forEach(applyEvent);
+      scanJob.after = snapshot.next;
+      if (snapshot.done) break;
+      if (!snapshot.events.length) await delay(1500);
+    }
+    if (report.status === "running") {
+      report.status = "interrupted";
+      report.error = "الفحص وقف قبل ما يكتمل.";
+      updateStatus(report.error, true);
+    }
+  } catch (error) {
+    report.status = "interrupted";
+    report.error = error instanceof ScanRequestError ? error.message : "حصل خطأ أثناء عرض النتائج.";
+    if ([400, 404, 413, 422].includes(error.statusCode)) {
+      scanJob = null;
+      saveScanJob();
+    }
+    resumeScan.hidden = !scanJob;
+    updateStatus(report.error, true);
+  } finally {
+    submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = false;
+    progressBox.hidden = true;
+    if (!jsonPreview.hidden) jsonText.value = formatReport();
+  }
+}
+
+form.addEventListener("submit", (event) => {
   event.preventDefault();
   if (submit.disabled) return;
 
@@ -268,77 +450,15 @@ form.addEventListener("submit", async (event) => {
     start_page: Number(startingPage.value),
     page_count: Number(pageCount.value),
   });
-  report = {
-    mode,
-    status: "running",
-    pages_scanned: 0,
-    summary: {articles: 0, extracted: 0, no_text: 0, errors: 0},
-    warnings: [],
-    results: [],
-  };
-  if (mode === "structured") Object.assign(report.summary, {opportunities: 0, no_opportunities: 0});
-  successLabel.textContent = mode === "structured" ? "عمليات مستخرجة" : "نصوص مستخرجة";
-  submit.disabled = true;
-  providerInput.disabled = true;
-  modeInput.disabled = true;
-  fallbackControls.disabled = true;
-  download.disabled = viewJson.disabled = true;
-  exportReport.value = "";
-  jsonPreview.hidden = true;
-  viewJson.setAttribute("aria-expanded", "false");
-  jsonText.value = copyStatus.textContent = "";
-  list.replaceChildren();
-  emptyState.hidden = false;
-  articleCount.textContent = successCount.textContent = errorCount.textContent = number.format(0);
-  progressBox.hidden = false;
-  progress.removeAttribute("value");
-  updateStatus("جاري قراءة صفحات المناقصات…");
+  resetResults(mode);
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  scanJob = {id, after: 0};
+  saveScanJob();
+  followScan(body);
+});
 
-  try {
-    const response = await fetch("/api/scan", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      cache: "no-store",
-      body,
-    });
-    if (!response.ok) {
-      let error;
-      if (response.headers.get("Content-Type")?.includes("application/json")) {
-        error = (await response.json()).error;
-      }
-      throw new Error(error || "تعذّر بدء الفحص.");
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let pending = "";
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      pending += decoder.decode(value, {stream: true});
-      let end;
-      while ((end = pending.indexOf("\n")) !== -1) {
-        const line = pending.slice(0, end);
-        pending = pending.slice(end + 1);
-        if (line) applyEvent(JSON.parse(line));
-      }
-    }
-    if (report.status === "running") throw new Error("الاتصال اتقطع قبل ما الفحص يخلص.");
-  } catch (error) {
-    report.status = "interrupted";
-    report.error = error instanceof TypeError || error instanceof SyntaxError
-      ? "تعذّر الاتصال بخدمة الفحص."
-      : error.message;
-    updateStatus(report.error, true);
-  } finally {
-    submit.disabled = false;
-    providerInput.disabled = false;
-    modeInput.disabled = false;
-    fallbackControls.disabled = false;
-    progressBox.hidden = true;
-    download.disabled = viewJson.disabled = false;
-    if (!jsonPreview.hidden) jsonText.value = formatReport();
-  }
+resumeScan.addEventListener("click", () => {
+  if (scanJob && !submit.disabled) followScan();
 });
 
 function formatReport() {
@@ -351,7 +471,7 @@ function formatReport() {
 }
 
 exportForm.addEventListener("submit", (event) => {
-  if (download.disabled) {
+  if (download.disabled || (event.submitter === downloadExcel && downloadExcel.disabled)) {
     event.preventDefault();
     return;
   }
@@ -368,3 +488,4 @@ viewJson.addEventListener("click", () => {
 });
 
 copyJson.addEventListener("click", () => copyText(jsonText, copyStatus, "تم نسخ JSON."));
+restoreScan();

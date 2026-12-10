@@ -2,3 +2,4 @@ Flask>=3.1,<4
 beautifulsoup4>=4.13,<5
 requests>=2.32,<3
 waitress>=3,<4
+openpyxl>=3.1.5,<4
