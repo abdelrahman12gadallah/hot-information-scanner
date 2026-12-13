@@ -61,7 +61,7 @@ COLUMN_DESCRIPTIONS = {
     ),
     "Application Language": "Language required for the application, in English. Default to Arabic when unspecified.",
     "Country/Countries": "ISO 3166-1 alpha-2 code, e.g. EG for an Egyptian entity. Separate multiple codes with a comma. Leave empty if unknown.",
-    SECTOR_COLUMN: "Required list of the smallest accurate set of approved sectors based on the actual deliverables. Put the primary sector first.",
+    SECTOR_COLUMN: "Approved sectors supported by actual deliverables, most relevant first. Return an empty array for manual review when the procurement scope is unclear.",
     DOCUMENTS_COLUMN: "Image URL from the scraper.",
     "Application Address": "English translation of the stated submission address. Otherwise empty.",
     "Application Address (Arabic)": "عنوان تقديم العطاء كما ورد في الإعلان. اتركه فارغًا لو غير مذكور.",

@@ -51,8 +51,11 @@ class ScanFeaturesTests(unittest.TestCase):
             return url.encode(), url, "image/jpeg", {}
 
         def operation(kind, english, arabic):
+            sector = "Maintenance & Facility Services" if kind == "practice" else "General Goods & Supplies"
             return {"opportunity_type": kind, "Tender Title(required)": english, "Title (Arabic)": arabic,
-                    "Eligible Applicant Category": "Company", "Sectors": "Trade & Tourism",
+                    "Eligible Applicant Category": "Company",
+                    "Sectors": [sector],
+                    "sector_evidence": [{"sector": sector, "quote": "maintenance" if kind == "practice" else "supplies"}],
                     "export_description_fields": [{"label": "النوع", "value": arabic, "value_en": english},
                                                   {"label": "الإطار القانوني", "value": "لائحة المناقصات والمزايدات",
                                                    "value_en": "Tenders and Auctions Regulations"}]}
@@ -107,7 +110,9 @@ class ScanFeaturesTests(unittest.TestCase):
     def test_retry_clears_unreadable_notice_when_the_same_operation_is_fully_read(self):
         operation = {"opportunity_type": "tender", "Tender Title(required)": "Public Tender — supplies",
                      "Title (Arabic)": "مناقصة عامة للتوريد", "Eligible Applicant Category": "Company",
-                     "Sectors": "Trade & Tourism", "export_description_fields": [
+                     "Sectors": ["General Goods & Supplies"],
+                     "sector_evidence": [{"sector": "General Goods & Supplies", "quote": "supplies"}],
+                     "export_description_fields": [
                          {"label": "النوع", "value": "مناقصة عامة", "value_en": "Public Tender"},
                      ]}
         replies = [json.dumps({"image_status": status, "entity_name": "", "opportunities": [operation]})

@@ -70,7 +70,7 @@ def build_tender_workbook(records):
     sector_validation = DataValidation(
         type="list", formula1="TenderSectors", allow_blank=True, showDropDown=False,
         showErrorMessage=False, showInputMessage=True,
-        promptTitle="Sectors", prompt="Select one sector, or type multiple sectors separated by a semicolon and a space.",
+        promptTitle="Sectors", prompt="Select one approved sector, or separate multiple sectors with ; and no spaces.",
     )
     apply_column_validation(sheet, SECTOR_COLUMN, sector_validation)
 

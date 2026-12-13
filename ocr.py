@@ -16,7 +16,7 @@ from tender_description import (
 )
 from tender_import import REQUIRED_TITLE, import_schema, normalize_import_row
 from tender_scope import AUCTION, INCLUDED_TYPES, is_in_scope_row, scope_text
-from tender_sectors import SECTOR_COLUMN, SECTOR_PROMPT
+from tender_sectors import SECTOR_COLUMN, SECTOR_EVIDENCE_KEY, SECTOR_EVIDENCE_SCHEMA, SECTOR_PROMPT, has_sector_evidence
 
 DEFAULT_PROVIDER = "gemini"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -67,18 +67,20 @@ EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخرا
    - انتبه للفرق بين الرقمين ٢ و ٣ في الخطوط الصغيرة.
 5. عدم التأليف: لا تضف أي معلومة غير موجودة في الصورة، ولا تحذف أي شرط مذكور في التذييل أو الجداول.
 
-املأ حقول قالب الاستيراد حسب وصف JSON Schema في نفس الطلب. ضع العنوان والوصف العربيين في Title (Arabic) وDescription (Arabic)، وترجم الحقول الإنجليزية بأمانة. استنتج نوع الجهة وطريقة التقديم من الإعلان إذا كانت واضحة. اكتب Deadline كتاريخ YYYY-MM-DD، وميّز بين Fixed Date وUpcoming وDate Not Announced. اكتب التأمين الابتدائي للعملية المؤهلة كرقم مستقل عن العملة، وسجّل ثمن الكراسة في Custom Fields. العملة الافتراضية EGP للمناقصات المصرية عند وجود مبلغ تأمين لم تُذكر عملته. اكتب Arabic كلغة افتراضية وEG كرمز الدولة للجهة المصرية. اترك الحقول النصية المجهولة نصًا فارغًا باستثناء Eligible Applicant Category وSectors الإلزاميين، ومبلغ التأمين غير المذكور null. لا تستنتج روابط أو مبالغ أو تواريخ غائبة أو غير مقروءة. أسماء وروابط ملفات المصدر يضيفها التطبيق."""
+املأ حقول قالب الاستيراد حسب وصف JSON Schema في نفس الطلب. ضع العنوان والوصف العربيين في Title (Arabic) وDescription (Arabic)، وترجم الحقول الإنجليزية بأمانة. استنتج نوع الجهة وطريقة التقديم من الإعلان إذا كانت واضحة. اكتب Deadline كتاريخ YYYY-MM-DD، وميّز بين Fixed Date وUpcoming وDate Not Announced. اكتب التأمين الابتدائي للعملية المؤهلة كرقم مستقل عن العملة، وسجّل ثمن الكراسة في Custom Fields. العملة الافتراضية EGP للمناقصات المصرية عند وجود مبلغ تأمين لم تُذكر عملته. اكتب Arabic كلغة افتراضية وEG كرمز الدولة للجهة المصرية. اترك الحقول النصية المجهولة نصًا فارغًا، واتبع قواعد الأهلية والقطاعات أدناه، ومبلغ التأمين غير المذكور null. لا تستنتج روابط أو مبالغ أو تواريخ غائبة أو غير مقروءة. أسماء وروابط ملفات المصدر يضيفها التطبيق."""
 
 EXTRACTION_PROMPT += "\n\n" + "\n\n".join((APPLICANT_ELIGIBILITY_PROMPT, SECTOR_PROMPT, DESCRIPTION_PROMPT))
 
 OPPORTUNITY_SCHEMA = import_schema()
+OPPORTUNITY_SCHEMA["properties"][SECTOR_COLUMN]["minItems"] = 0
 OPPORTUNITY_SCHEMA["properties"]["opportunity_type"] = {
     "type": "string",
     "enum": list(INCLUDED_TYPES),
     "description": "Internal classification based on the stated type of this eligible process.",
 }
 OPPORTUNITY_SCHEMA["properties"][DESCRIPTION_FIELDS_KEY] = DESCRIPTION_FIELDS_SCHEMA
-OPPORTUNITY_SCHEMA["required"].extend(("opportunity_type", DESCRIPTION_FIELDS_KEY))
+OPPORTUNITY_SCHEMA["properties"][SECTOR_EVIDENCE_KEY] = SECTOR_EVIDENCE_SCHEMA
+OPPORTUNITY_SCHEMA["required"].extend(("opportunity_type", DESCRIPTION_FIELDS_KEY, SECTOR_EVIDENCE_KEY))
 
 EXTRACTION_SCHEMA = {
     "type": "object",
@@ -376,15 +378,18 @@ def prepare_opportunity(operation, entity, shared_description_fields, index):
         raise IncompleteResponse("العنوان المطلوب للتصدير ناقص.")
     if not row[APPLICANT_CATEGORY_COLUMN]:
         raise IncompleteResponse("تصنيف المتقدمين ناقص أو شروط الإعلان خارج الفئات المعتمدة (Company، Individual، Ngo).")
+    title = " ".join((row["Title (Arabic)"] or row[REQUIRED_TITLE]).split())
     if not row[SECTOR_COLUMN]:
-        raise IncompleteResponse("تصنيف القطاع ناقص أو غير معتمد.")
+        raise IncompleteResponse(f"القطاع محتاج مراجعة لتحديد نطاق التوريد أو الخدمة: {title}")
     description_fields = operation.get(DESCRIPTION_FIELDS_KEY)
     if not isinstance(description_fields, list) or not description_fields:
         raise IncompleteResponse("حقول الوصف المطلوبة للتصدير ناقصة.")
+    if not has_sector_evidence(row[SECTOR_COLUMN], operation.get(SECTOR_EVIDENCE_KEY),
+                               (row[REQUIRED_TITLE], row["Title (Arabic)"]), description_fields):
+        raise IncompleteResponse(f"القطاع محتاج مراجعة لأن دليله مش موجود في عنوان العملية أو موضوعها: {title}")
     export_ar, export_en = format_export_descriptions([*shared_description_fields, *description_fields])
     if not export_ar or not export_en:
         raise IncompleteResponse("الوصف المنظّم بالعربي والإنجليزي ناقص.")
-    title = " ".join((row["Title (Arabic)"] or row[REQUIRED_TITLE]).split())
     description = " ".join((row["Description (Arabic)"] or row["Description"] or "").split())
     row["Description (Arabic)"] = export_ar
     row["Description"] = export_en
@@ -402,7 +407,8 @@ def structured_instruction(retry):
     instruction = "استخرج المناقصات والممارسات المؤهلة فقط من صورة الإعلان المرفقة."
     if retry:
         instruction += (
-            " أعد القراءة. رجّع JSON مكتملًا وقطاعًا معتمدًا وقيمتين عربية وإنجليزية لكل حقل وصف موجود."
+            " أعد القراءة. تحقّق من دليل كل قطاع في العنوان أو الموضوع، وسيب القطاعات فاضية للمراجعة لو النطاق مش واضح."
+            " رجّع JSON مكتملًا وقيمتين عربية وإنجليزية لكل حقل وصف موجود."
             " صنّف المتقدمين حسب شروط الإعلان، وسيب التصنيف فارغًا لو الإعلان قصر التقديم على فئات خارج القائمة."
         )
     return instruction
