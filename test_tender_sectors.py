@@ -72,6 +72,7 @@ class TenderSectorTests(unittest.TestCase):
         return {"opportunity_type": "tender", "Tender Title(required)": "Public Tender — water treatment chemicals",
                 "Title (Arabic)": "مناقصة توريد كيماويات معالجة المياه",
                 "Eligible Applicant Category": "Company", "Sectors": [CHEMICALS, ENVIRONMENT],
+                "applicant_evidence": [{"category": "Company", "basis": "commercial_scope", "quote": "توريد كيماويات"}],
                 "sector_evidence": [{"sector": sector, "quote": "كيماويات معالجة المياه"} for sector in (CHEMICALS, ENVIRONMENT)],
                 "export_description_fields": [{"label": "الموضوع", "value": "توريد كيماويات معالجة المياه",
                                                "value_en": "Supply of water treatment chemicals"}]}

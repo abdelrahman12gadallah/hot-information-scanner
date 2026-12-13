@@ -92,7 +92,7 @@ def import_rows(records):
             raise ValueError("عنوان المناقصة مطلوب لكل عملية.")
         if is_in_scope_row(row):
             if not row[APPLICANT_CATEGORY_COLUMN]:
-                raise ValueError(f"راجع تصنيف المتقدمين في الصف {len(rows) + 2}. القيم المعتمدة Company أو Individual أو Ngo.")
+                raise ValueError(f"راجع تصنيف المتقدمين في الصف {len(rows) + 2}. القيم المعتمدة Company أو Individual أو Ngo أو Institute.")
             if not row[SECTOR_COLUMN]:
                 raise ValueError(f"تصنيف قطاع معتمد مطلوب في الصف {len(rows) + 2}. اعمل الفحص تاني لو النتيجة قديمة.")
             rows.append(row)

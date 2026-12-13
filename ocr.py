@@ -9,7 +9,10 @@ from time import monotonic, sleep
 import requests
 from urllib3.exceptions import ReadTimeoutError
 
-from applicant_eligibility import APPLICANT_CATEGORY_COLUMN, APPLICANT_ELIGIBILITY_PROMPT
+from applicant_eligibility import (
+    APPLICANT_CATEGORY_COLUMN, APPLICANT_ELIGIBILITY_PROMPT, APPLICANT_EVIDENCE_KEY, APPLICANT_EVIDENCE_SCHEMA,
+    has_applicant_evidence,
+)
 from tender_description import (
     DESCRIPTION_FIELDS_KEY, DESCRIPTION_FIELDS_SCHEMA, DESCRIPTION_PROMPT, SHARED_DESCRIPTION_FIELDS_KEY,
     format_export_descriptions,
@@ -80,7 +83,10 @@ OPPORTUNITY_SCHEMA["properties"]["opportunity_type"] = {
 }
 OPPORTUNITY_SCHEMA["properties"][DESCRIPTION_FIELDS_KEY] = DESCRIPTION_FIELDS_SCHEMA
 OPPORTUNITY_SCHEMA["properties"][SECTOR_EVIDENCE_KEY] = SECTOR_EVIDENCE_SCHEMA
-OPPORTUNITY_SCHEMA["required"].extend(("opportunity_type", DESCRIPTION_FIELDS_KEY, SECTOR_EVIDENCE_KEY))
+OPPORTUNITY_SCHEMA["properties"][APPLICANT_EVIDENCE_KEY] = APPLICANT_EVIDENCE_SCHEMA
+OPPORTUNITY_SCHEMA["required"].extend((
+    "opportunity_type", DESCRIPTION_FIELDS_KEY, SECTOR_EVIDENCE_KEY, APPLICANT_EVIDENCE_KEY,
+))
 
 EXTRACTION_SCHEMA = {
     "type": "object",
@@ -376,18 +382,22 @@ def prepare_opportunity(operation, entity, shared_description_fields, index):
     row = normalize_import_row(operation)
     if not row[REQUIRED_TITLE]:
         raise IncompleteResponse("العنوان المطلوب للتصدير ناقص.")
-    if not row[APPLICANT_CATEGORY_COLUMN]:
-        raise IncompleteResponse("تصنيف المتقدمين ناقص أو شروط الإعلان خارج الفئات المعتمدة (Company، Individual، Ngo).")
     title = " ".join((row["Title (Arabic)"] or row[REQUIRED_TITLE]).split())
+    if not row[APPLICANT_CATEGORY_COLUMN]:
+        raise IncompleteResponse(f"فئة المتقدمين محتاجة مراجعة لأن شروط الأهلية أو صفة المتقدم مش واضحة: {title}")
     if not row[SECTOR_COLUMN]:
         raise IncompleteResponse(f"القطاع محتاج مراجعة لتحديد نطاق التوريد أو الخدمة: {title}")
     description_fields = operation.get(DESCRIPTION_FIELDS_KEY)
     if not isinstance(description_fields, list) or not description_fields:
         raise IncompleteResponse("حقول الوصف المطلوبة للتصدير ناقصة.")
-    if not has_sector_evidence(row[SECTOR_COLUMN], operation.get(SECTOR_EVIDENCE_KEY),
-                               (row[REQUIRED_TITLE], row["Title (Arabic)"]), description_fields):
+    titles = (row[REQUIRED_TITLE], row["Title (Arabic)"])
+    all_description_fields = [*shared_description_fields, *description_fields]
+    if not has_applicant_evidence(row[APPLICANT_CATEGORY_COLUMN], operation.get(APPLICANT_EVIDENCE_KEY),
+                                  titles, all_description_fields):
+        raise IncompleteResponse(f"فئة المتقدمين محتاجة مراجعة لأن تصنيفها مش مسنود بنطاق العملية أو شروطها: {title}")
+    if not has_sector_evidence(row[SECTOR_COLUMN], operation.get(SECTOR_EVIDENCE_KEY), titles, description_fields):
         raise IncompleteResponse(f"القطاع محتاج مراجعة لأن دليله مش موجود في عنوان العملية أو موضوعها: {title}")
-    export_ar, export_en = format_export_descriptions([*shared_description_fields, *description_fields])
+    export_ar, export_en = format_export_descriptions(all_description_fields)
     if not export_ar or not export_en:
         raise IncompleteResponse("الوصف المنظّم بالعربي والإنجليزي ناقص.")
     description = " ".join((row["Description (Arabic)"] or row["Description"] or "").split())
@@ -409,7 +419,7 @@ def structured_instruction(retry):
         instruction += (
             " أعد القراءة. تحقّق من دليل كل قطاع في العنوان أو الموضوع، وسيب القطاعات فاضية للمراجعة لو النطاق مش واضح."
             " رجّع JSON مكتملًا وقيمتين عربية وإنجليزية لكل حقل وصف موجود."
-            " صنّف المتقدمين حسب شروط الإعلان، وسيب التصنيف فارغًا لو الإعلان قصر التقديم على فئات خارج القائمة."
+            " راجع دليل كل فئة من المتقدمين، وسيب التصنيف فارغًا لو مفيش فئة مدعومة بوضوح."
         )
     return instruction
 

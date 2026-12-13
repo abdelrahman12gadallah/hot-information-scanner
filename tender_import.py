@@ -43,8 +43,8 @@ COLUMN_DESCRIPTIONS = {
         "A club, university, or company name alone does not establish its status. Leave empty if unclear."
     ),
     APPLICANT_CATEGORY_COLUMN: (
-        "Classify eligible bidders from the closed taxonomy based on this row's English text and conditions. "
-        "Leave empty only if the notice explicitly restricts bidders to parties outside the approved categories."
+        "Classify the applicant's expected contractual capacity. Use exact approved values separated by semicolons without spaces. "
+        "Leave empty for review if the announcement does not support a classification."
     ),
     "Deadline Type": "Fixed Date for a stated submission or opening date; Upcoming for an explicitly forthcoming date; otherwise Date Not Announced.",
     "Deadline": "Submission deadline, or published bid opening date if no submission deadline is listed. Format YYYY-MM-DD. Leave empty if absent or illegible. Do not use the publication or inquiry date.",

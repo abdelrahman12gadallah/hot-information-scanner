@@ -47,7 +47,6 @@ def build_tender_workbook(records):
 
     validations = (
         (ORGANIZATION_TYPE_COLUMN, ORGANIZATION_TYPES),
-        (APPLICANT_CATEGORY_COLUMN, APPLICANT_COMBINATIONS),
         ("Deadline Type", DEADLINE_TYPES),
         ("Bid Bond Currency", BID_BOND_CURRENCIES),
         (APPLICATION_METHOD_COLUMN, APPLICATION_METHODS),
@@ -64,7 +63,18 @@ def build_tender_workbook(records):
     choices_sheet = workbook.create_sheet("Lists")
     for sector in SECTORS:
         choices_sheet.append((sector,))
+    for index, combination in enumerate(APPLICANT_COMBINATIONS, 1):
+        choices_sheet.cell(row=index, column=2, value=combination)
     choices_sheet.sheet_state = "hidden"
+    applicant_range = f"{quote_sheetname(choices_sheet.title)}!$B$1:$B${len(APPLICANT_COMBINATIONS)}"
+    workbook.defined_names.add(DefinedName("TenderApplicantCategories", attr_text=applicant_range))
+    applicant_validation = DataValidation(
+        type="list", formula1="TenderApplicantCategories", allow_blank=False,
+        showDropDown=False, showErrorMessage=True, errorStyle="stop",
+        errorTitle="Invalid Eligible Applicant Category",
+        error="Select an approved category or combination from the list.",
+    )
+    apply_column_validation(sheet, APPLICANT_CATEGORY_COLUMN, applicant_validation)
     sector_range = f"{quote_sheetname(choices_sheet.title)}!$A$1:$A${len(SECTORS)}"
     workbook.defined_names.add(DefinedName("TenderSectors", attr_text=sector_range))
     sector_validation = DataValidation(

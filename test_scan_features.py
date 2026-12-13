@@ -54,6 +54,8 @@ class ScanFeaturesTests(unittest.TestCase):
             sector = "Maintenance & Facility Services" if kind == "practice" else "General Goods & Supplies"
             return {"opportunity_type": kind, "Tender Title(required)": english, "Title (Arabic)": arabic,
                     "Eligible Applicant Category": "Company",
+                    "applicant_evidence": [{"category": "Company", "basis": "commercial_scope",
+                                            "quote": "maintenance" if kind == "practice" else "supplies"}],
                     "Sectors": [sector],
                     "sector_evidence": [{"sector": sector, "quote": "maintenance" if kind == "practice" else "supplies"}],
                     "export_description_fields": [{"label": "النوع", "value": arabic, "value_en": english},
@@ -110,6 +112,7 @@ class ScanFeaturesTests(unittest.TestCase):
     def test_retry_clears_unreadable_notice_when_the_same_operation_is_fully_read(self):
         operation = {"opportunity_type": "tender", "Tender Title(required)": "Public Tender — supplies",
                      "Title (Arabic)": "مناقصة عامة للتوريد", "Eligible Applicant Category": "Company",
+                     "applicant_evidence": [{"category": "Company", "basis": "commercial_scope", "quote": "supplies"}],
                      "Sectors": ["General Goods & Supplies"],
                      "sector_evidence": [{"sector": "General Goods & Supplies", "quote": "supplies"}],
                      "export_description_fields": [
