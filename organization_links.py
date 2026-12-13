@@ -43,7 +43,7 @@ def load_directory():
     for record in records:
         name = record["name"]
         directory[name] = {**record, **DIRECTORY_OVERRIDES.get(name, {})}
-        for spelling in (name, *directory[name].get("aliases", ())):
+        for spelling in (name, directory[name].get("arabic_name", ""), *directory[name].get("aliases", ())):
             key = organization_name_key(spelling)
             if key:
                 names[key].add(name)
@@ -168,6 +168,8 @@ def enrich_organization(row):
     record = DIRECTORY.get(name, {})
     if name:
         row["Organization"] = name
+        if record.get("arabic_name"):
+            row["Organization (Arabic)"] = record["arabic_name"]
     parent = DIRECTORY.get(record.get("parent"), {})
     homepage = website_url(record.get("website"))
     parent_site = website_url(parent.get("website"))

@@ -111,3 +111,33 @@ class OrganizationLinkTests(unittest.TestCase):
         self.assertEqual(exported[LINK_COLUMN], CHILD)
         self.assertEqual(body[headings.index(LINK_COLUMN)], CHILD)
         self.assertEqual(exported["Tender URL"], row["Tender URL"])
+
+    def test_south_minya_uses_the_same_parent_first_hierarchy_in_both_exports(self):
+        ministry = "Ministry of Water Resources and Irrigation"
+        authority = "Egyptian Public Authority for Drainage Projects"
+        directorate = "General Directorate of Drainage in South Minya"
+        expected = f"{ministry} - {authority} - {directorate}"
+        expected_ar = "وزارة الموارد المائية والري - الهيئة المصرية العامة لمشروعات الصرف - الإدارة العامة لصرف جنوب المنيا"
+        row = {
+            "Tender Title(required)": "Public Tender — drainage works",
+            "Organization": f"{directorate} - {authority} - {ministry}",
+            "Organization (Arabic)": "الإدارة العامة لصرف جنوب المنيا",
+            "Eligible Applicant Category": "Company",
+            "Sectors": "Real Estate, Construction & Infrastructure",
+        }
+        data = {"report": json.dumps([row])}
+        with app.test_client() as client, patch("organization_links.checked_website", side_effect=lambda url, _: url):
+            json_response = client.post("/results.json", data=data)
+            excel_response = client.post("/results.xlsx", data=data)
+        self.assertEqual(json_response.status_code, 200)
+        self.assertEqual(excel_response.status_code, 200)
+        exported, = json_response.get_json()
+        workbook = load_workbook(io.BytesIO(excel_response.data), read_only=True)
+        self.addCleanup(workbook.close)
+        headers, record = list(workbook.active.values)
+        self.assertEqual(headers, IMPORT_COLUMNS)
+        self.assertEqual(record[headers.index("Organization")], exported["Organization"])
+        self.assertEqual(record[headers.index("Organization (Arabic)")], exported["Organization (Arabic)"])
+        self.assertEqual(exported["Organization"], expected)
+        self.assertEqual(exported["Organization (Arabic)"], expected_ar)
+        self.assertEqual(exported[LINK_COLUMN], "https://mwri.gov.eg/")

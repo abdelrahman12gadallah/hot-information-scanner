@@ -33,8 +33,8 @@ COLUMN_DESCRIPTIONS = {
     "Title (Arabic)": "عنوان العملية العربي كما يُفهم من الإعلان.",
     "Description": "Full, accurate English translation of the Arabic description.",
     "Description (Arabic)": "وصف عربي كامل ومنقح يضم تفاصيل العملية والجهة والشروط المشتركة.",
-    "Organization": "Official English name, or a faithful English translation of the organization.",
-    "Organization (Arabic)": "الاسم العربي للجهة المعلنة كما ورد في الإعلان.",
+    "Organization": "Official English name or faithful translation. If the notice identifies an organizational hierarchy, list the stated parent bodies first and the issuing unit last, separated by ' - '.",
+    "Organization (Arabic)": "الاسم العربي للجهة المعلنة. لو الإعلان موضح التسلسل الإداري، اكتب الجهات المذكورة من الجهة الأم لحد الوحدة المعلنة، وافصل بينها باستخدام ' - '.",
     LINK_COLUMN: "Official website URL only if printed in the notice. Otherwise empty.",
     ORGANIZATION_TYPE_COLUMN: (
         "Classify the issuing organization. Use Government for a government body or public entity, "
