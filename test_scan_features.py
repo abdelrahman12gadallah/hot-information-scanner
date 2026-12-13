@@ -6,11 +6,12 @@ from unittest.mock import patch
 
 import app
 from scan_jobs import ScanJobs
-from scanner import posts_published_on
+from scanner import TemporarySourceError, posts_published_on, read_source, scan
+from tender_import import IMPORT_COLUMNS
 
 
 class ScanFeaturesTests(unittest.TestCase):
-    def test_archive_accepts_only_the_exact_day_and_skips_auctions(self):
+    def test_archive_keeps_auction_headlines_and_filters_only_by_date(self):
         def post(title, body, day, slug):
             return {"title": {"rendered": title}, "excerpt": {"rendered": body},
                     "date": day, "link": f"https://hotinformation.news/{slug}/"}
@@ -19,11 +20,73 @@ class ScanFeaturesTests(unittest.TestCase):
                 post("Practice", "ممارسة محدودة للتوريد", "2026-12-09T00:00:00", "practice"),
                 post("Auction", "مزايدة علنية", "2026-12-09T15:00:00", "auction"),
                 post("Next day", "مناقصة عامة", "2026-12-10T00:00:00", "next")]
-        with patch("scanner.read_source", return_value=(json.dumps(data).encode(), "", "application/json", {"X-WP-TotalPages": "1"})):
+        responses = [(json.dumps(page).encode(), "", "application/json", {"X-WP-TotalPages": "2"})
+                     for page in (data[:2], data[2:])]
+        with patch("scanner.read_source", side_effect=responses), patch("scanner.scan_wait"):
             listings, pages = posts_published_on(None, date(2026, 12, 9))
-        self.assertEqual(pages, 1)
-        self.assertEqual([item.scope for item in listings.values()], ["tender", "practice"])
+        self.assertEqual(pages, 2)
+        self.assertEqual([item.scope for item in listings.values()], ["tender", "practice", "mixed"])
         self.assertTrue(all(item.published_at.startswith("2026-12-09T") for item in listings.values()))
+
+    def test_scan_reads_all_images_under_auction_headline(self):
+        day = date(2026, 12, 9)
+        site = "https://hotinformation.news"
+        article = f"{site}/auction/"
+        paths = [f"/wp-content/uploads/{name}.jpg" for name in ("mixed", "auction", "unreadable", "final")]
+        images = "".join(f'<img data-lazy-src="{path}">' for path in paths)
+        html = f'<main><article class="type-post"><h1>مزايدة علنية</h1><div class="entry-content">{images}</div></article></main>'
+        archive = [{"date": day.isoformat(), "link": article, "title": {"rendered": "مزايدة علنية"},
+                    "excerpt": {"rendered": "بيع بالمزاد"}}]
+
+        def get_source(_session, url, _limit, kind):
+            if kind == "json":
+                return json.dumps(archive).encode(), url, "application/json", {"X-WP-TotalPages": "1"}
+            if kind == "html":
+                self.assertEqual(url, article)
+                return html.encode(), url, "text/html", {}
+            return url.encode(), url, "image/jpeg", {}
+
+        def operation(kind, english, arabic):
+            return {"opportunity_type": kind, "Tender Title(required)": english, "Title (Arabic)": arabic,
+                    "Eligible Applicant Category": "Company", "Sectors": "Trade & Tourism",
+                    "export_description_fields": [{"label": "النوع", "value": arabic, "value_en": english},
+                                                  {"label": "الإطار القانوني", "value": "لائحة المناقصات والمزايدات",
+                                                   "value_en": "Tenders and Auctions Regulations"}]}
+
+        def provider(status, *operations):
+            return json.dumps({"image_status": status, "entity_name": "", "opportunities": operations})
+
+        tender = operation("tender", "Public Tender — supplies", "مناقصة عامة للتوريد")
+        practice = operation("practice", "Public Practice — maintenance", "ممارسة عامة للصيانة")
+        auction = operation("auction", "Public Auction — sale", "مزايدة علنية للبيع")
+        replies = [provider("readable", tender, auction, practice), provider("readable", auction),
+                   provider("needs_review"), provider("needs_review"), provider("readable", practice)]
+        with (patch("scanner.read_source", side_effect=get_source) as source, patch("scanner.scan_wait"),
+              patch("ocr.gemini_opportunities_text", side_effect=replies) as ocr, patch("ocr.sleep")):
+            events = list(scan("fixture", 1, 1, "gemini", "structured", publication_date=day))
+        self.assertEqual(ocr.call_count, 5)
+        self.assertEqual([call.args[1] for call in source.call_args_list if call.args[-1] == "image"],
+                         [site + path for path in paths])
+        results = [event["result"] for event in events if event["type"] == "result"]
+        self.assertEqual([result["status"] for result in results], ["ok", "no_opportunities", "error", "ok"])
+        self.assertIn("غير مقروء", results[2]["error"])
+        self.assertEqual(results[2]["image_url"], site + paths[2])
+        self.assertEqual(events[-1]["type"], "done")
+        rows = [item["import_row"] for result in results for item in result.get("opportunities", [])]
+        self.assertEqual([row["Tender Title(required)"] for row in rows],
+                         ["Public Tender — supplies", "Public Practice — maintenance", "Public Practice — maintenance"])
+        self.assertTrue(all(tuple(row) == IMPORT_COLUMNS for row in rows))
+        exported = app.app.test_client().post("/results.json", data={"report": json.dumps(rows)})
+        self.assertEqual(exported.status_code, 200)
+        self.assertEqual(len(exported.get_json()), 3)
+
+    def test_temporary_image_failure_retries_before_succeeding(self):
+        expected = (b"image", "https://hotinformation.news/wp-content/uploads/image.jpg", "image/jpeg", {})
+        with (patch("scanner.read_source_once", side_effect=[TemporarySourceError("503"), expected]) as attempt,
+              patch("scanner.scan_wait") as pause):
+            self.assertEqual(read_source(None, expected[1], 100, "image"), expected)
+        self.assertEqual(attempt.call_count, 2)
+        pause.assert_called_once_with(1, None)
 
     def test_stop_is_idempotent_and_preserves_completed_results(self):
         entered, released, closed = Event(), Event(), Event()

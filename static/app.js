@@ -51,7 +51,7 @@ const errorCount = document.querySelector("#error-count");
 const number = new Intl.NumberFormat("ar-EG");
 const dateFormat = new Intl.DateTimeFormat("ar-EG", {dateStyle: "long", timeZone: "UTC"});
 const providerNames = Object.fromEntries([...providerInput.options].map(option => [option.value, option.textContent]));
-const statusLabels = {ok: "تم استخراج النص", no_text: "مفيش نص", no_opportunities: "مفيش عمليات مقروءة", partial: "استخراج جزئي", error: "خطأ في الفحص"};
+const statusLabels = {ok: "تم استخراج النص", no_text: "لا يوجد نص مؤهل", no_opportunities: "لا توجد مناقصات أو ممارسات", partial: "استخراج جزئي", error: "خطأ في الفحص"};
 const appRoot = form.dataset.appRoot;
 const savedJobKey = appRoot === "/" ? "hot-information-scan-job" : `hot-information-scan-job:${appRoot}`;
 const retryableScanStatuses = new Set([408, 429, 500, 502, 503, 504]);
@@ -145,7 +145,8 @@ function updateStatus(text, isError = false) {
 }
 
 function renderArchive(day, notices) {
-  const scopeLabels = {tender: "مناقصة", practice: "ممارسة", mixed: "إعلان مختلط"};
+  const scopeLabels = {tender: "العنوان يشير لمناقصة", practice: "العنوان يشير لممارسة",
+    mixed: "مذكور مزايدة · الصورة قيد التحقق", unverified: "النوع يتحدد من الصورة"};
   archiveTitle.textContent = `إعلانات ${formattedDate(day)} (${number.format(notices.length)})`;
   archiveList.replaceChildren(...notices.map(notice => {
     const item = document.createElement("li");
@@ -166,7 +167,7 @@ function renderArchive(day, notices) {
 }
 
 function emptyDateMessage(day) {
-  return `مفيش مناقصات أو ممارسات منشورة يوم ${formattedDate(day)}.`;
+  return `مفيش إعلانات في أرشيف يوم ${formattedDate(day)}.`;
 }
 
 showDateNotices.addEventListener("click", async () => {
@@ -378,10 +379,11 @@ function applyEvent(event) {
       report.status = report.warnings.length || report.summary.errors ? "completed_with_errors" : "completed";
       if (report.warnings.length) {
         updateStatus(report.warnings.map(item => item.message).join(" "), true);
-      } else if (report.mode === "structured" && report.summary.articles && !report.summary.opportunities) {
-        updateStatus("الإعلانات موجودة، ومفيش عمليات اتقرأت بنجاح للتنزيل. راجعي تفاصيل الفحص.", report.summary.errors > 0);
       } else if (report.summary.errors) {
         updateStatus("الفحص خلص. راجع تفاصيل الصور اللي حصل فيها خطأ.", true);
+      } else if ((report.mode === "structured" || report.publication_date)
+          && report.summary.articles && !(report.summary.opportunities ?? report.summary.extracted)) {
+        updateStatus("تم فحص الصور، ومفيش مناقصات أو ممارسات للتنزيل في الاختيار ده.");
       } else if (!report.summary.articles) {
         download.disabled = viewJson.disabled = false;
         updateStatus(report.publication_date

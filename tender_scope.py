@@ -62,7 +62,15 @@ def classify_listing(*texts):
 
 
 def is_in_scope_row(row):
-    fields = ("Tender Title(required)", "Title (Arabic)", "Description", "Description (Arabic)", "Custom Fields")
+    titles = (row.get("Tender Title(required)"), row.get("Title (Arabic)"))
+    title_kinds = {
+        match.lastgroup
+        for title in titles if isinstance(title, str)
+        for match in PROCESS_WORD.finditer(scope_text(title))
+    }
+    if title_kinds:
+        return bool(title_kinds.intersection(INCLUDED_TYPES)) and AUCTION not in title_kinds
+    fields = ("Description", "Description (Arabic)", "Custom Fields")
     texts = [row.get(field, "") for field in fields]
     return (
         not has_auction(*texts)

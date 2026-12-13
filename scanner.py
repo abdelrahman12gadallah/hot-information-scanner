@@ -20,7 +20,9 @@ CATEGORY_PATH = "/category/مناقصات/"
 CATEGORY_URL = requests.Request("GET", SOURCE + CATEGORY_PATH).prepare().url
 SOURCE_TIMEZONE = ZoneInfo("Africa/Cairo")
 DAY_POSTS_URL = f"{SOURCE}/wp-json/wp/v2/posts"
-TENDER_CATEGORY_ID = 27
+# WordPress groups auction notices under tenders and also publishes notices
+# under supplier registration and exclusive requests.
+NOTICE_CATEGORY_IDS = "27,28,93"
 POSTS_PER_REQUEST = 100
 MAX_PAGES = 5
 MAX_START_PAGE = 100_000
@@ -30,6 +32,10 @@ IMAGE_LIMIT = 6 * 1024 * 1024
 
 
 class ScanCancelled(Exception):
+    pass
+
+
+class TemporarySourceError(ScanError):
     pass
 
 
@@ -73,6 +79,16 @@ SOURCE_FORMATS = {
 
 
 def read_source(session, url, limit, kind):
+    for delay in (1, 2, None):
+        try:
+            return read_source_once(session, url, limit, kind)
+        except TemporarySourceError:
+            if delay is None:
+                raise
+            scan_wait(delay, getattr(session, "cancelled", None))
+
+
+def read_source_once(session, url, limit, kind):
     formats, format_error = SOURCE_FORMATS[kind]
     try:
         for _ in range(4):
@@ -85,6 +101,8 @@ def read_source(session, url, limit, kind):
 
                 if response.status_code == 429:
                     raise StopScan("المصدر طلب تقليل عدد الطلبات. جرّب مرة تانية بعد شوية.")
+                if response.status_code in {408, 500, 502, 503, 504}:
+                    raise TemporarySourceError(f"المصدر رجّع خطأ HTTP {response.status_code}.")
                 if not response.ok:
                     raise ScanError(f"المصدر رجّع خطأ HTTP {response.status_code}.")
 
@@ -101,19 +119,18 @@ def read_source(session, url, limit, kind):
 
         raise ScanError("رابط المصدر فيه تحويلات كتير.")
     except requests.RequestException:
-        raise ScanError("الاتصال بالمصدر اتعطّل أو انتهت مهلته.") from None
+        raise TemporarySourceError("الاتصال بالمصدر اتعطّل أو انتهت مهلته.") from None
 
 
 def get_source(session, url, limit, *, image=False):
     return read_source(session, url, limit, "image" if image else "html")[:3]
 
 
-def eligible_listing(link, title, summary, *, published_at=None):
-    scope = classify_listing(title, *summary)
+def notice_listing(link, title, summary, *, published_at=None):
     slug = unquote(urlsplit(link).path).replace("-", " ")
-    if scope and (scope == MIXED or not has_auction(slug)):
-        return Listing(title, scope, published_at)
-    return None
+    headings = (title, *summary, slug)
+    scope = MIXED if has_auction(*headings) else classify_listing(*headings)
+    return Listing(title, scope or "unverified", published_at)
 
 
 def category_page(session, url):
@@ -130,9 +147,7 @@ def category_page(session, url):
         title = anchor.get_text(" ", strip=True)
         card = anchor.find_parent("article") or anchor.find_parent(class_="mg-blog-post-box")
         summary = [node.get_text(" ", strip=True) for node in card.select("p, .entry-summary")] if card else []
-        listing = eligible_listing(link, title, summary)
-        if listing:
-            posts[link] = listing
+        posts[link] = notice_listing(link, title, summary)
     next_link = page.select_one(".pagination a.next[href], .nav-links a.next.page-numbers[href]")
     next_url = source_url(url, next_link["href"]) if next_link else None
     if next_url:
@@ -147,7 +162,7 @@ def posts_published_on(session, day, *, cancelled=None):
     # WordPress accepts these bounds in the site's local time. Filter the results again
     # because the end bound can include a post published at midnight the next day.
     params = {
-        "categories": TENDER_CATEGORY_ID,
+        "categories": NOTICE_CATEGORY_IDS,
         "after": datetime.combine(day, time.min).isoformat(),
         "before": datetime.combine(day + timedelta(days=1), time.min).isoformat(),
         "per_page": POSTS_PER_REQUEST,
@@ -176,9 +191,7 @@ def posts_published_on(session, day, *, cancelled=None):
                     continue
                 title = BeautifulSoup(record["title"]["rendered"], "html.parser").get_text(" ", strip=True)
                 excerpt = BeautifulSoup(record["excerpt"]["rendered"], "html.parser").get_text(" ", strip=True)
-                listing = eligible_listing(link, title, [excerpt], published_at=published.isoformat())
-                if listing:
-                    posts[link] = listing
+                posts[link] = notice_listing(link, title, [excerpt], published_at=published.isoformat())
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ScanError("أرشيف التاريخ رجّع بيانات غير صالحة. جرّبي الفحص مرة تانية.") from None
         last_page = total_pages
@@ -204,13 +217,11 @@ def article_images(session, url, scope):
 
     headings = [node.get_text(" ", strip=True) for node in root.select("h1, .entry-title, p, td, th")]
     if has_auction(*headings):
-        if classify_listing(*headings) != MIXED:
-            return [], None, None
         scope = MIXED
 
     images = {}
     for image in root.select("img.single-featured-image, img.wp-post-image, .entry-content img, .wp-block-image img, img.alignnone, img.aligncenter"):
-        link = source_url(url, image.get("data-src") or image.get("src"))
+        link = source_url(url, image.get("data-lazy-src") or image.get("data-src") or image.get("src"))
         if link and unquote(urlsplit(link).path).startswith("/wp-content/uploads/"):
             images[link] = None
     if not images:
@@ -282,7 +293,11 @@ class OCRChain:
                     text = recognize(session, provider, key, image, mime_type, retry_transient=len(self.credentials) == 1)
                     if has_auction(text):
                         raise ScanError("النص المستخرج شمل جزء مزايدة. استخدم الاستخراج المنظّم لفصل العمليات.")
-                    result = {"text": text, "status": "ok" if text else "no_text"}
+                    if not text:
+                        raise ScanError("الصورة ما اتقرتش. راجعها أو جرّب مزوّد تاني.")
+                    if not classify_listing(text):
+                        raise ScanError("نوع العملية مش واضح في النص. راجع الصورة أو استخدم الاستخراج المنظّم.")
+                    result = {"text": text, "status": "ok"}
             except ScanError as error:
                 previous_error = self.errors[index] = error
                 if isinstance(error, StopScan):
@@ -368,7 +383,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
             if not structured:
                 entry["text"] = None
             try:
-                images, article_date, scope = article_images(source, article_url, listing.scope)
+                images, article_date, _ = article_images(source, article_url, listing.scope)
                 entry["published_at"] = listing.published_at or article_date
             except StopScan as error:
                 yield {"type": "fatal", "message": str(error)}
@@ -376,20 +391,20 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
             except ScanError as error:
                 yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
                 continue
-            if scope == MIXED and not chain.supports_mixed:
-                continue
-
+            # Capable providers classify each image, including those with misleading headlines.
+            separate_processes = not structured and chain.supports_mixed
             for image_url in images:
                 entry["image_url"] = image_url
-                cache_key = (image_url, not structured and scope == MIXED)
                 try:
-                    if cache_key not in scanned_images:
+                    if image_url not in scanned_images:
                         if previous_image:
                             scan_wait(IMAGE_PAUSE_SECONDS, cancelled)
                         previous_image = True
                         image, _, mime_type = get_source(source, image_url, IMAGE_LIMIT, image=True)
-                        scanned_images[cache_key] = yield from chain.read_image(ocr_session, image, mime_type, mixed=scope == MIXED)
-                    result = dict(entry, **scanned_images[cache_key])
+                        scanned_images[image_url] = yield from chain.read_image(
+                            ocr_session, image, mime_type, mixed=separate_processes,
+                        )
+                    result = dict(entry, **scanned_images[image_url])
                     if structured:
                         result["opportunities"] = [
                             dict(opportunity, import_row=with_image_source(opportunity["import_row"], image_url, article_url))

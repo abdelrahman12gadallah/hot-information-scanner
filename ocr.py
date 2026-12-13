@@ -51,6 +51,8 @@ EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخرا
 
 مهمتك: اقرأ الصورة بدقة واستخرج فقط المناقصات العامة والمحدودة والمحلية والممارسات العامة أو المحدودة، بما فيها التأجيلات والاستدراكات الخاصة بالعمليات المؤهلة. تجاهل تماماً المزادات والمزايدات بكل أنواعها وأي عملية لا يثبت أنها مناقصة أو ممارسة. لو الإعلان مختلط استخرج كل عملية مؤهلة لوحدها واستبعد عنوان المزايدة ووصفها وشروطها ومبالغها. أعد فرصاً فارغة لو مفيش عمليات مؤهلة. ضمّن البيانات المشتركة التي تسري بالفعل على كل عملية مؤهلة.
 
+افحص كل أجزاء الصورة من أولها لآخرها، بما فيها الأعمدة والصفوف والإعلانات المتجاورة. عنوان مزايدة في أول الصورة لا يحدد نوع باقي العمليات. استخدم needs_review في image_status لو الصورة أو جزء منها غير مقروء لدرجة تمنع التأكد من وجود عمليات مؤهلة أو تحديد نوعها. رجّع العمليات الواضحة حتى لو جزء آخر محتاج مراجعة. استخدم readable مع قائمة فارغة فقط إذا أمكن التأكد من عدم وجود عمليات مؤهلة.
+
 قواعد الاستخراج والصياغة الصارمة:
 1. الفصل التام: إذا احتوت الصورة على أكثر من عملية مؤهلة (سواء في قائمة مرقمة أو جدول)، استخرج كل عملية كعنصر منفصل. انسخ نوع العملية المثبت في الإعلان في العنوان وحدد opportunity_type بقيمة tender أو practice.
 2. صيغة العنوان (title): ابدأ بنوع الإجراء ثم شرطة ثم اسم العملية، مثال:
@@ -81,6 +83,11 @@ OPPORTUNITY_SCHEMA["required"].extend(("opportunity_type", DESCRIPTION_FIELDS_KE
 EXTRACTION_SCHEMA = {
     "type": "object",
     "properties": {
+        "image_status": {
+            "type": "string",
+            "enum": ["readable", "needs_review"],
+            "description": "Whether the image can be reviewed fully for eligible processes.",
+        },
         "entity_name": {
             "type": "string",
             "description": "اسم الجهة المعلنة المشتركة بالعربية، أو سلسلة فارغة إذا لم تظهر جهة مشتركة مقروءة.",
@@ -96,7 +103,7 @@ EXTRACTION_SCHEMA = {
             "items": OPPORTUNITY_SCHEMA,
         },
     },
-    "required": ["entity_name", SHARED_DESCRIPTION_FIELDS_KEY, "opportunities"],
+    "required": ["image_status", "entity_name", SHARED_DESCRIPTION_FIELDS_KEY, "opportunities"],
     "additionalProperties": False,
 }
 
@@ -328,13 +335,16 @@ def parse_opportunities(text, provider, model):
         result = json.loads(text)
         entity = result["entity_name"]
         operations = result["opportunities"]
+        image_status = result["image_status"]
         shared_description_fields = result.get(SHARED_DESCRIPTION_FIELDS_KEY, [])
-        if not isinstance(entity, str) or not isinstance(operations, list) or not isinstance(shared_description_fields, list):
+        if (image_status not in ("readable", "needs_review") or not isinstance(entity, str)
+                or not isinstance(operations, list) or not isinstance(shared_description_fields, list)):
             raise ValueError
     except (ValueError, KeyError, TypeError):
         raise IncompleteResponse(f"{label} مرجّعش JSON صالح للصورة دي.") from None
 
-    opportunities, issues = [], []
+    opportunities = []
+    issues = ["الصورة أو جزء منها غير مقروء ومحتاج مراجعة يدوية."] if image_status == "needs_review" else []
     for index, operation in enumerate(operations, 1):
         try:
             item = prepare_opportunity(operation, entity.strip(), shared_description_fields, len(opportunities) + 1)
@@ -351,8 +361,10 @@ def parse_opportunities(text, provider, model):
 def prepare_opportunity(operation, entity, shared_description_fields, index):
     if not isinstance(operation, dict):
         raise IncompleteResponse("البيانات مش بصيغة عملية منظّمة.")
-    if operation.get("opportunity_type") not in INCLUDED_TYPES or not is_in_scope_row(operation):
+    if operation.get("opportunity_type") not in INCLUDED_TYPES:
         return None
+    if not is_in_scope_row(operation):
+        raise IncompleteResponse("نوع العملية المؤهلة مش واضح في البيانات المستخرجة.")
     if entity and not operation.get("Organization (Arabic)"):
         operation = {**operation, "Organization (Arabic)": entity}
     row = normalize_import_row(operation)
@@ -373,7 +385,7 @@ def prepare_opportunity(operation, entity, shared_description_fields, index):
     row["Description (Arabic)"] = export_ar
     row["Description"] = export_en
     if not is_in_scope_row(row):
-        return None
+        raise IncompleteResponse("نوع العملية المؤهلة مش واضح بعد تنسيق البيانات.")
     return {
         "title": title,
         "description": description,
