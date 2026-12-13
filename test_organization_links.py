@@ -1,0 +1,113 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from openpyxl import load_workbook
+
+from app import app
+from organization_links import (
+    LINK_COLUMN, checked_printed_website, checked_website, enrich_organization, issuer_name, website_url,
+)
+from tender_import import IMPORT_COLUMNS
+
+CHILD = "https://www.alexwater.com.eg/2016/tender"
+HOME = "https://www.alexwater.com.eg/"
+PARENT = "https://www.hcww.com.eg/"
+
+
+class OrganizationLinkTests(unittest.TestCase):
+    def setUp(self):
+        self.row = {"Organization (Arabic)": "شَرِكَة مياه الشرب بالاسكندرية", LINK_COLUMN: PARENT}
+
+    def resolve(self, *working):
+        with patch("organization_links.checked_website", side_effect=lambda url, _: url if url in working else "") as check:
+            enrich_organization(self.row)
+        return [call.args[0] for call in check.call_args_list]
+
+    def test_canonical_name_and_child_have_priority_over_parent(self):
+        self.assertEqual(self.resolve(CHILD, HOME, PARENT), [CHILD])
+        self.assertEqual(self.row["Organization"], "Alexandria Water Company")
+        self.assertEqual(self.row[LINK_COLUMN], CHILD)
+
+    def test_try_issuer_homepage_before_parent(self):
+        self.assertEqual(self.resolve(HOME, PARENT), [CHILD, HOME])
+        self.assertEqual(self.row[LINK_COLUMN], HOME)
+
+    def test_parent_used_when_both_direct_links_fail(self):
+        self.assertEqual(self.resolve(PARENT), [CHILD, HOME, PARENT])
+        self.assertEqual(self.row[LINK_COLUMN], PARENT)
+
+    def test_parent_in_spreadsheet_and_unsupported_publisher_link(self):
+        self.row = {"Organization (Arabic)": "محافظة القاهرة – حي السلام أول", LINK_COLUMN: "https://etenders.gov.eg/tenders"}
+        cairo = "https://cairo.gov.eg/"
+        self.assertEqual(self.resolve(cairo), [cairo])
+        self.assertEqual(self.row[LINK_COLUMN], cairo)
+
+    def test_no_issuer_match_or_verified_site(self):
+        self.assertIsNone(issuer_name("منظمة العمل الدولية", "UNDP"))
+        self.row = {"Organization (Arabic)": "جهة غير معروفة", LINK_COLUMN: "https://hotinformation.news/a"}
+        self.assertEqual(self.resolve(), [])
+        self.assertEqual(self.row[LINK_COLUMN], "")
+
+    def test_printed_link_for_unlisted_issuer_requires_identity_check(self):
+        self.row = {"Organization": "New Organization", LINK_COLUMN: "https://new-organization.org/procurement"}
+        with patch("organization_links.checked_printed_website", return_value=self.row[LINK_COLUMN]) as check:
+            enrich_organization(self.row)
+        self.assertEqual(check.call_args.args[1], ("new organization",))
+        self.assertEqual(self.row[LINK_COLUMN], "https://new-organization.org/procurement")
+
+    def test_invalid_and_cross_domain_redirect_links_are_rejected(self):
+        for link in ("file:///etc/passwd", "https://127.0.0.1/", "https://alexwater.com.eg@other.org/",
+                     "https://other.org:8080/", "https://etenders.gov.eg/"):
+            self.assertEqual(website_url(link), "")
+        checked_website.cache_clear()
+        self.addCleanup(checked_website.cache_clear)
+        with patch("organization_links.requests.Session") as factory, patch("organization_links.public_addresses", return_value=["8.8.8.8"]):
+            get = factory.return_value.__enter__.return_value.get
+            response = get.return_value.__enter__.return_value
+            response.is_redirect = True
+            response.headers = {"Location": "https://other.org/"}
+            self.assertEqual(checked_website(CHILD, 1), "")
+            self.assertEqual(checked_website(CHILD, 1), "")
+            self.assertEqual(get.call_count, 1)
+
+    def test_unlisted_site_checks_identity_and_never_opens_private_addresses(self):
+        url = "https://new-organization.org/procurement"
+        checked_printed_website.cache_clear()
+        self.addCleanup(checked_printed_website.cache_clear)
+        with patch("organization_links.HTTPSConnectionPool") as factory, patch("organization_links.socket.getaddrinfo") as dns:
+            dns.return_value = [(0, 0, 0, "", ("127.0.0.1", 0))]
+            self.assertEqual(checked_printed_website(url, ("new organization",), 1), "")
+            factory.assert_not_called()
+            dns.return_value = [(0, 0, 0, "", ("8.8.8.8", 0))]
+            request = factory.return_value.__enter__.return_value.request
+            request.return_value.status = 200
+            request.return_value.read.return_value = b"<title>Different Publisher</title>"
+            self.assertEqual(checked_printed_website(url, ("new organization",), 2), "")
+            self.assertEqual(request.call_count, 1)
+            request.return_value.read.return_value = b'<meta property="og:site_name" content="New Organization">'
+            self.assertEqual(checked_printed_website(url, ("new organization",), 3), url)
+            self.assertEqual(factory.call_args.args, ("8.8.8.8",))
+            self.assertEqual(factory.call_args.kwargs["server_hostname"], "new-organization.org")
+            self.assertEqual(request.call_args.args, ("GET", "/procurement"))
+
+    def test_json_and_excel_preserve_the_27_columns_and_same_link(self):
+        row = {**self.row, "Tender Title(required)": "Public Tender — office supplies",
+               "Eligible Applicant Category": "Company", "Sectors": "Trade & Tourism",
+               "Tender URL": "https://hotinformation.news/tender-example"}
+        data = {"report": json.dumps([row])}
+        with app.test_client() as client, patch("organization_links.checked_website", return_value=CHILD):
+            json_response = client.post("/results.json", data=data)
+            excel_response = client.post("/results.xlsx", data=data)
+        self.assertEqual(json_response.status_code, 200, json_response.get_data(as_text=True))
+        self.assertEqual(excel_response.status_code, 200)
+        exported = json_response.get_json()[0]
+        workbook = load_workbook(io.BytesIO(excel_response.data), read_only=True)
+        headings, body = list(workbook.worksheets[0].values)
+        self.assertEqual(tuple(exported), headings)
+        self.assertEqual(headings, IMPORT_COLUMNS)
+        self.assertEqual(len(headings), 27)
+        self.assertEqual(exported[LINK_COLUMN], CHILD)
+        self.assertEqual(body[headings.index(LINK_COLUMN)], CHILD)
+        self.assertEqual(exported["Tender URL"], row["Tender URL"])

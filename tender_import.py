@@ -4,6 +4,7 @@ from math import isfinite
 from urllib.parse import unquote, urlsplit
 
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN, APPLICANT_COMBINATIONS, canonical_applicant_category
+from organization_links import LINK_COLUMN, enrich_organization
 from organization_reference import ORGANIZATION_TYPES, reference_organization_type
 from tender_sectors import SECTOR_COLUMN, SECTORS, normalize_sectors
 
@@ -25,7 +26,7 @@ BID_BOND_CURRENCIES = ("EGP", "USD", "EUR")
 APPLICATION_METHODS = ("Offline", "Online", "Hybrid")
 APPLICATION_METHOD_BY_NAME = {**{choice.casefold(): choice for choice in APPLICATION_METHODS}, "email": "Online"}
 WESTERN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
-URL_COLUMNS = {"Organization Link (if exists)", "Tender URL", "Application URL (if exists)"}
+URL_COLUMNS = {LINK_COLUMN, "Tender URL", "Application URL (if exists)"}
 
 COLUMN_DESCRIPTIONS = {
     REQUIRED_TITLE: "Concise English title including the stated tender or practice type.",
@@ -34,7 +35,7 @@ COLUMN_DESCRIPTIONS = {
     "Description (Arabic)": "وصف عربي كامل ومنقح يضم تفاصيل العملية والجهة والشروط المشتركة.",
     "Organization": "Official English name, or a faithful English translation of the organization.",
     "Organization (Arabic)": "الاسم العربي للجهة المعلنة كما ورد في الإعلان.",
-    "Organization Link (if exists)": "Official website URL only if printed in the notice. Otherwise empty.",
+    LINK_COLUMN: "Official website URL only if printed in the notice. Otherwise empty.",
     ORGANIZATION_TYPE_COLUMN: (
         "Classify the issuing organization. Use Government for a government body or public entity, "
         "Ngo for a non-governmental nonprofit, Institutional Donor for an institutional funding organization, "
@@ -172,6 +173,7 @@ def normalize_import_row(values, *, default_bond_currency=True):
         row["Bid Bond Currency"] = currency
     else:
         row["Bid Bond Currency"] = "EGP" if default_bond_currency and not currency and row["Country/Countries"] == "EG" else ""
+    enrich_organization(row)
     return row
 
 

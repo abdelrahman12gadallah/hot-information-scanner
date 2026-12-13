@@ -30,7 +30,7 @@ SCAN_HEARTBEAT_SECONDS = 10
 scan_jobs = ScanJobs()
 PROJECT_FILES = (
     "app.py", "scanner.py", "scan_jobs.py", "ocr.py", "tender_import.py", "tender_excel.py", "tender_scope.py",
-    "organization_reference.py", "organization_reference.json",
+    "organization_reference.py", "organization_reference.json", "organization_links.py", "organization_directory.json",
     "applicant_eligibility.py", "tender_sectors.py", "tender_description.py", "requirements.txt", "README.md",
     "templates/index.html", "static/app.css", "static/app.js",
 )
