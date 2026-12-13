@@ -18,6 +18,9 @@ const dateFields = document.querySelector("#date-fields");
 const publicationDate = document.querySelector("#publication-date");
 const dateHint = document.querySelector("#date-hint");
 const showDateNotices = document.querySelector("#show-date-notices");
+const dateScope = document.querySelector("#date-scope");
+const noticeFields = document.querySelector("#notice-fields");
+const selectedNotice = document.querySelector("#selected-notice");
 const pageFields = document.querySelector("#page-fields");
 const pageHint = document.querySelector("#page-hint");
 const startingPage = document.querySelector("#start-page");
@@ -57,6 +60,8 @@ const savedJobKey = appRoot === "/" ? "hot-information-scan-job" : `hot-informat
 const retryableScanStatuses = new Set([408, 429, 500, 502, 503, 504]);
 let report;
 let scanJob;
+let archiveDate;
+let archiveRequest;
 
 function selectedMode() {
   return modeField.hidden ? "raw" : modeInput.value;
@@ -121,9 +126,13 @@ updateProvider();
 
 function updateScanSelection() {
   const byDate = scanBy.value === "date";
+  const singleNotice = byDate && dateScope.value === "notice";
   dateFields.hidden = !byDate;
   pageFields.hidden = pageHint.hidden = byDate;
-  publicationDate.disabled = !byDate || submit.disabled;
+  publicationDate.disabled = dateScope.disabled = !byDate || submit.disabled;
+  noticeFields.hidden = !singleNotice;
+  selectedNotice.required = singleNotice;
+  selectedNotice.disabled = !singleNotice || submit.disabled || archiveDate !== publicationDate.value;
   startingPage.disabled = pageCount.disabled = byDate || submit.disabled;
   dateHint.textContent = publicationDate.value
     ? `${formattedDate(publicationDate.value)} · توقيت القاهرة`
@@ -134,8 +143,29 @@ function formattedDate(day) {
   return dateFormat.format(new Date(`${day}T00:00:00Z`));
 }
 
-scanBy.addEventListener("change", updateScanSelection);
-publicationDate.addEventListener("input", updateScanSelection);
+function cancelArchiveRequest() {
+  archiveRequest?.abort();
+  archiveRequest = null;
+}
+
+function changeDateSelection() {
+  if (archiveRequest) status.hidden = true;
+  cancelArchiveRequest();
+  if (archiveDate !== publicationDate.value) {
+    archiveDate = undefined;
+    selectedNotice.replaceChildren(new Option("اختاري إعلان من اليوم", ""));
+    archive.hidden = true;
+  }
+  updateScanSelection();
+  if (scanBy.value === "date" && dateScope.value === "notice"
+      && archiveDate !== publicationDate.value && publicationDate.validity.valid) {
+    loadDateNotices();
+  }
+}
+
+scanBy.addEventListener("change", changeDateSelection);
+publicationDate.addEventListener("input", changeDateSelection);
+dateScope.addEventListener("change", changeDateSelection);
 updateScanSelection();
 
 function updateStatus(text, isError = false) {
@@ -144,7 +174,7 @@ function updateStatus(text, isError = false) {
   status.textContent = text;
 }
 
-function renderArchive(day, notices) {
+function renderArchive(day, notices, chosenUrl = archiveDate === day ? selectedNotice.value : "") {
   const scopeLabels = {tender: "العنوان يشير لمناقصة", practice: "العنوان يشير لممارسة",
     mixed: "مذكور مزايدة · الصورة قيد التحقق", unverified: "النوع يتحدد من الصورة"};
   archiveTitle.textContent = `إعلانات ${formattedDate(day)} (${number.format(notices.length)})`;
@@ -164,41 +194,55 @@ function renderArchive(day, notices) {
   archive.hidden = !notices.length;
   archive.open = Boolean(notices.length);
   if (notices.length) emptyState.hidden = true;
+  archiveDate = day;
+  selectedNotice.replaceChildren(new Option(notices.length ? "اختاري إعلان من اليوم" : "مفيش إعلانات في اليوم ده", ""),
+    ...notices.map(notice => new Option(notice.title, notice.article_url)));
+  selectedNotice.value = notices.some(notice => notice.article_url === chosenUrl) ? chosenUrl : "";
+  updateScanSelection();
 }
 
 function emptyDateMessage(day) {
   return `مفيش إعلانات في أرشيف يوم ${formattedDate(day)}.`;
 }
 
-showDateNotices.addEventListener("click", async () => {
-  if (submit.disabled || !publicationDate.reportValidity()) return;
+async function loadDateNotices(manual = false) {
+  if (submit.disabled || scanBy.value !== "date" || !publicationDate.reportValidity()) return;
   const day = publicationDate.value;
-  submit.disabled = scanBy.disabled = publicationDate.disabled = showDateNotices.disabled = true;
+  cancelArchiveRequest();
+  const request = new AbortController();
+  archiveRequest = request;
+  const timeout = setTimeout(() => request.abort(), 20000);
   updateStatus(`جاري جلب إعلانات ${formattedDate(day)}…`);
   try {
     const response = await fetch(`${appRoot}api/notices?publication_date=${encodeURIComponent(day)}`, {
-      cache: "no-store", signal: AbortSignal.timeout(20000),
+      cache: "no-store", signal: request.signal,
     });
     const payload = await response.json();
+    if (archiveRequest !== request) return;
     if (!response.ok) throw new ScanRequestError(payload.error);
     if (payload.publication_date !== day || !Array.isArray(payload.notices)) throw new ScanRequestError();
-    if (report?.publication_date !== day) {
+    if (manual && report?.publication_date !== day) {
       resetResults(selectedMode());
       report.publication_date = day;
       report.status = "listed";
       scanJob = null;
       saveScanJob();
     }
-    articleCount.textContent = number.format(payload.notices.length);
+    if (manual && report.status === "listed") articleCount.textContent = number.format(payload.notices.length);
     renderArchive(day, payload.notices);
     if (payload.notices.length) status.hidden = true;
     else updateStatus(emptyDateMessage(day));
   } catch (error) {
-    updateStatus(error instanceof ScanRequestError && error.message ? error.message : "تعذّر جلب إعلانات التاريخ. جرّبي تاني.", true);
+    if (archiveRequest === request) {
+      updateStatus(error instanceof ScanRequestError && error.message ? error.message : "تعذّر جلب إعلانات التاريخ. جرّبي تاني.", true);
+    }
   } finally {
-    submit.disabled = scanBy.disabled = publicationDate.disabled = showDateNotices.disabled = false;
+    clearTimeout(timeout);
+    if (archiveRequest === request) archiveRequest = null;
   }
-});
+}
+
+showDateNotices.addEventListener("click", () => loadDateNotices(true));
 
 async function copyText(textarea, feedback, message) {
   try {
@@ -331,6 +375,7 @@ function applyEvent(event) {
       if (metadata.publication_date) {
         scanBy.value = "date";
         publicationDate.value = metadata.publication_date;
+        dateScope.value = metadata.notice_url ? "notice" : "day";
         updateScanSelection();
       } else if (metadata.start_page) {
         scanBy.value = "pages";
@@ -347,7 +392,9 @@ function applyEvent(event) {
       articleCount.textContent = number.format(event.total);
       progress.max = Math.max(1, event.total);
       progress.value = 0;
-      if (report.publication_date && Array.isArray(event.notices)) renderArchive(report.publication_date, event.notices);
+      if (report.publication_date && Array.isArray(event.notices)) {
+        renderArchive(report.publication_date, event.notices, report.notice_url);
+      }
       break;
     case "progress":
       progress.value = event.current;
@@ -514,6 +561,7 @@ async function requestScan(body) {
 }
 
 async function followScan(body) {
+  cancelArchiveRequest();
   submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = scanBy.disabled = true;
   showDateNotices.disabled = true;
   stopScan.hidden = !report.can_stop;
@@ -565,6 +613,13 @@ form.addEventListener("submit", (event) => {
   const selection = scanBy.value === "date"
     ? {publication_date: publicationDate.value}
     : {start_page: Number(startingPage.value), page_count: Number(pageCount.value)};
+  if (selection.publication_date && dateScope.value === "notice") {
+    if (archiveDate !== publicationDate.value || !selectedNotice.value) {
+      updateStatus("اختاري إعلان من قائمة إعلانات اليوم الأول.", true);
+      return;
+    }
+    selection.notice_url = selectedNotice.value;
+  }
   const body = JSON.stringify({
     provider: providerInput.value,
     mode,

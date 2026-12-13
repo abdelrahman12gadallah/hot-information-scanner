@@ -12,9 +12,65 @@ from ocr import extract_opportunities
 from scan_jobs import ScanJobs
 from scanner import TemporarySourceError, article_images, posts_published_on, read_source, scan
 from tender_import import IMPORT_COLUMNS
+from tender_scope import Listing
 
 
 class ScanFeaturesTests(unittest.TestCase):
+    def test_date_scan_can_scan_one_notice_or_the_entire_day(self):
+        day = date(2026, 12, 9)
+        site = "https://hotinformation.news"
+        first, second = f"{site}/first-notice/", f"{site}/second-notice/"
+        published = "2026-12-09T10:00:00+02:00"
+        archive = {first: Listing("First notice", "tender", published),
+                   second: Listing("Second notice", "tender", published)}
+        images = {
+            first: [f"{site}/wp-content/uploads/first-1.jpg", f"{site}/wp-content/uploads/first-2.jpg"],
+            second: [f"{site}/wp-content/uploads/second.jpg"],
+        }
+        client = app.app.test_client()
+        for selection, expected in (({"notice_url": first}, [first]), ({}, [first, second])):
+            with (self.subTest(selection=selection),
+                  patch("scanner.posts_published_on", return_value=(archive, 1)) as archive_lookup,
+                  patch("scanner.article_images", side_effect=lambda _, url, scope: (images[url], None, scope)) as open_notice,
+                  patch("scanner.get_source", return_value=(b"image", "", "image/jpeg")) as download,
+                  patch("scanner.recognize", return_value="مناقصة عامة لتوريد معدات") as recognize,
+                  patch("scanner.scan_wait")):
+                response = client.post("/api/scan", json={"publication_date": day.isoformat(), "api_key": "fixture",
+                                                        **selection})
+                self.assertEqual(response.status_code, 200)
+                events = [json.loads(line) for line in response.data.splitlines()]
+            self.assertEqual(archive_lookup.call_args.args[1], day)
+            self.assertEqual([call.args[1] for call in open_notice.call_args_list], expected)
+            expected_images = [url for article in expected for url in images[article]]
+            self.assertEqual([call.args[1] for call in download.call_args_list], expected_images)
+            self.assertEqual(recognize.call_count, len(expected_images))
+            self.assertEqual(events[0].get("notice_url"), selection.get("notice_url"))
+            self.assertEqual(events[1]["total"], len(expected))
+            self.assertEqual([n["article_url"] for n in events[1]["notices"]], [first, second])
+            self.assertEqual([e["result"]["article_url"] for e in events if e["type"] == "result"],
+                             [article for article in expected for _ in images[article]])
+
+    def test_selected_notice_must_belong_to_the_requested_day(self):
+        day = date(2026, 12, 9)
+        todays_url = "https://hotinformation.news/today/"
+        previous_url = "https://hotinformation.news/yesterday/"
+        with (patch("scanner.posts_published_on", return_value=({todays_url: Listing("Today", "tender")}, 1)),
+              patch("scanner.article_images") as open_notice, patch("scanner.OCRChain.read_image") as ocr):
+            events = list(scan("fixture", 1, 1, publication_date=day, notice_url=previous_url))
+        self.assertEqual([event["type"] for event in events], ["start", "fatal"])
+        self.assertIn("تاريخ النشر", events[-1]["message"])
+        open_notice.assert_not_called()
+        ocr.assert_not_called()
+
+    def test_scan_rejects_malformed_notice_selection_instead_of_scanning_everything(self):
+        client = app.app.test_client()
+        for selection in ({"notice_url": "https://outside.example/notice", "publication_date": "2026-12-09"},
+                          {"notice_url": "", "publication_date": "2026-12-09"},
+                          {"notice_url": "https://hotinformation.news/notice", "start_page": 1, "page_count": 1}):
+            with self.subTest(selection=selection), patch("app.scan") as start:
+                self.assertEqual(client.post("/api/scan", json={"api_key": "fixture", **selection}).status_code, 400)
+                start.assert_not_called()
+
     def test_archive_keeps_auction_headlines_and_filters_only_by_date(self):
         def post(title, body, day, slug):
             return {"title": {"rendered": title}, "excerpt": {"rendered": body},

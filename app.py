@@ -16,7 +16,7 @@ from waitress import serve
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN
 from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS, ScanError
 from scan_jobs import ScanJobs
-from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, scan
+from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, scan, source_url
 from tender_excel import build_tender_workbook
 from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
 from tender_scope import is_in_scope_row
@@ -219,9 +219,19 @@ def scan_events(data, *, cancelled=None):
 
     provider, key = credentials[0]
     publication_date = data.get("publication_date")
+    notice_url = None
+    if "notice_url" in data:
+        selected = data["notice_url"]
+        if publication_date is None:
+            raise ValueError("اختاري تاريخ النشر قبل فحص إعلان واحد.")
+        if (not isinstance(selected, str) or len(selected) > 2048
+                or not selected.startswith("https://")
+                or not (notice_url := source_url(CATEGORY_URL, selected))):
+            raise ValueError("اختاري إعلان صالح من قائمة إعلانات التاريخ.")
     if publication_date is not None:
         day = parse_publication_date(publication_date)
-        return scan(key, 1, 1, provider, mode, credentials[1:], publication_date=day, cancelled=cancelled)
+        return scan(key, 1, 1, provider, mode, credentials[1:], publication_date=day,
+                    notice_url=notice_url, cancelled=cancelled)
 
     start_page = data.get("start_page")
     page_count = data.get("page_count")

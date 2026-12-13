@@ -342,7 +342,7 @@ class OCRChain:
 
 
 def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="raw", fallbacks=(), *,
-         publication_date=None, cancelled=None):
+         publication_date=None, notice_url=None, cancelled=None):
     structured = mode == "structured"
     chain = OCRChain([(provider, api_key), *fallbacks], structured, cancelled=cancelled)
     scanned_images = {}
@@ -350,6 +350,8 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
     selection = {"publication_date": publication_date.isoformat()} if publication_date else {
         "start_page": start_page, "pages_requested": page_count,
     }
+    if notice_url is not None:
+        selection["notice_url"] = notice_url
     yield {
         "type": "start",
         "source": CATEGORY_URL,
@@ -365,12 +367,19 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
     provider_session = requests.Session() if cancelled is None else ScanSession(cancelled)
     with source_session as source, provider_session as ocr_session:
         source.headers["User-Agent"] = "HotInformationOCR/1.0"
+        notices = None
         if publication_date:
             try:
                 posts, pages_scanned = posts_published_on(source, publication_date, cancelled=cancelled)
             except ScanError as error:
                 yield {"type": "fatal", "message": str(error)}
                 return
+            notices = archive_notices(posts)
+            if notice_url is not None:
+                if notice_url not in posts:
+                    yield {"type": "fatal", "message": "الإعلان المختار مش موجود في أرشيف تاريخ النشر ده. اختاري إعلان من قائمة اليوم."}
+                    return
+                posts = {notice_url: posts[notice_url]}
         else:
             posts, visited = {}, set()
             url = CATEGORY_URL if start_page == 1 else f"{CATEGORY_URL}page/{start_page}/"
@@ -392,8 +401,8 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
             pages_scanned = len(visited)
 
         discovered = {"type": "discovered", "pages": pages_scanned, "total": len(posts)}
-        if publication_date:
-            discovered["notices"] = archive_notices(posts)
+        if notices is not None:
+            discovered["notices"] = notices
         yield discovered
         for index, (article_url, listing) in enumerate(posts.items(), 1):
             title = listing.title

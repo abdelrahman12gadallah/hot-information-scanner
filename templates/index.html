@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#091513">
   <title>فاحص المناقصات | Hot Information</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=13) }}">
-  <script defer src="{{ url_for('static', filename='app.js', v=21) }}"></script>
+  <script defer src="{{ url_for('static', filename='app.js', v=22) }}"></script>
 </head>
 <body>
   <header class="site-header">
@@ -92,6 +92,17 @@
             <label for="publication-date">تاريخ النشر</label>
             <input id="publication-date" type="date" max="{{ today }}" value="{{ today }}" required aria-describedby="date-hint">
             <span id="date-hint" class="hint">حسب تاريخ النشر على Hot Information بتوقيت القاهرة.</span>
+            <label for="date-scope">نطاق الفحص</label>
+            <select id="date-scope">
+              <option value="day">فحص اليوم بالكامل</option>
+              <option value="notice">فحص إعلان واحد</option>
+            </select>
+            <div class="field" id="notice-fields" hidden>
+              <label for="selected-notice">الإعلان المطلوب فحصه</label>
+              <select id="selected-notice" disabled>
+                <option value="">اختاري إعلان من اليوم</option>
+              </select>
+            </div>
             <button class="download" id="show-date-notices" type="button">عرض إعلانات التاريخ</button>
           </div>
           <div class="page-fields" id="page-fields" hidden>
