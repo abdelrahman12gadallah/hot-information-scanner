@@ -8,11 +8,12 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+from notice_upload import upload_images
 from ocr import (
     GEMINI_STRUCTURED_MODEL, IMAGE_PAUSE_SECONDS, PROVIDERS, STRUCTURED_PROVIDERS, ScanError, StopScan,
     TemporaryProviderError, extract_opportunities, recognize,
 )
-from tender_import import with_image_source
+from tender_import import with_image_source, with_upload_source
 from tender_scope import MIXED, Listing, classify_listing, has_auction
 
 SOURCE = "https://hotinformation.news"
@@ -215,9 +216,11 @@ def upload_url(base, value):
     return None
 
 
-def article_images(session, url, scope):
+def read_article(session, url, scope, *, single_only=False):
     data, url, _ = get_source(session, url, HTML_LIMIT)
     page = BeautifulSoup(data, "html.parser", from_encoding="utf-8")
+    if single_only and not page.select_one("body.single-post"):
+        raise ScanError("الرابط مش صفحة إعلان واحدة. افتحي الإعلان نفسه وانسخي رابط الصفحة.")
     root = page.select_one("main .mg-blog-post-box, main article.type-post")
     if not root:
         raise ScanError("ملقيتش محتوى الإعلان في صفحة المناقصة.")
@@ -251,7 +254,13 @@ def article_images(session, url, scope):
     if not images:
         raise ScanError("ملقيتش صورة إعلان في الصفحة.")
     date = page.select_one('meta[property="article:published_time"], meta[property="og:article:published_time"]')
-    return list(images), date.get("content") if date else None, scope
+    heading = root.select_one("h1, .entry-title")
+    title = heading.get_text(" ", strip=True) if heading else ""
+    return list(images), date.get("content") if date else None, scope, title
+
+
+def article_images(session, url, scope):
+    return read_article(session, url, scope)[:3]
 
 
 class OCRChain:
@@ -341,20 +350,60 @@ class OCRChain:
         raise ScanError(f"المزوّدون ما قدروش يكمّلوا فحص الصورة. {details}".strip())
 
 
+def scan_uploaded_notice(session, chain, upload, cancelled):
+    yield {"type": "discovered", "pages": 0, "total": 1}
+    yield {"type": "progress", "current": 1, "title": upload.filename}
+    images = upload_images(upload)
+    try:
+        for index, (page, image, mime_type) in enumerate(images):
+            if cancelled is not None and cancelled.is_set():
+                raise ScanCancelled
+            if index:
+                scan_wait(IMAGE_PAUSE_SECONDS, cancelled)
+            entry = {"title": f"{upload.filename} · صفحة {page}" if page else upload.filename,
+                     "article_url": None, "published_at": None, "image_url": None}
+            try:
+                if isinstance(image, ScanError):
+                    raise image
+                extraction = yield from chain.read_image(
+                    session, image, mime_type, mixed=not chain.structured and chain.supports_mixed,
+                )
+                if chain.structured:
+                    extraction["opportunities"] = [
+                        dict(opportunity, import_row=with_upload_source(opportunity["import_row"], upload.filename, page))
+                        for opportunity in extraction["opportunities"]
+                    ]
+                yield {"type": "result", "result": dict(entry, **extraction)}
+            except StopScan as error:
+                yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
+                yield {"type": "fatal", "message": str(error)}
+                return
+            except ScanError as error:
+                yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
+    finally:
+        images.close()
+    yield {"type": "done"}
+
+
 def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="raw", fallbacks=(), *,
-         publication_date=None, notice_url=None, cancelled=None):
+         publication_date=None, notice_url=None, direct_url=None, upload=None, cancelled=None):
     structured = mode == "structured"
     chain = OCRChain([(provider, api_key), *fallbacks], structured, cancelled=cancelled)
     scanned_images = {}
     previous_image = False
-    selection = {"publication_date": publication_date.isoformat()} if publication_date else {
-        "start_page": start_page, "pages_requested": page_count,
-    }
+    if upload is not None:
+        selection = {"upload_name": upload.filename}
+    elif direct_url:
+        selection = {"direct_url": direct_url}
+    elif publication_date:
+        selection = {"publication_date": publication_date.isoformat()}
+    else:
+        selection = {"start_page": start_page, "pages_requested": page_count}
     if notice_url is not None:
         selection["notice_url"] = notice_url
     yield {
         "type": "start",
-        "source": CATEGORY_URL,
+        "source": direct_url or (None if upload is not None else CATEGORY_URL),
         "ocr_provider": provider,
         "ocr_model": chain.models[0],
         "mode": mode,
@@ -368,7 +417,13 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
     with source_session as source, provider_session as ocr_session:
         source.headers["User-Agent"] = "HotInformationOCR/1.0"
         notices = None
-        if publication_date:
+        if upload is not None:
+            yield from scan_uploaded_notice(ocr_session, chain, upload, cancelled)
+            return
+        if direct_url:
+            posts = {direct_url: Listing("الإعلان من الرابط", "unverified")}
+            pages_scanned = 1
+        elif publication_date:
             try:
                 posts, pages_scanned = posts_published_on(source, publication_date, cancelled=cancelled)
             except ScanError as error:
@@ -411,7 +466,20 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
             if not structured:
                 entry["text"] = None
             try:
-                images, article_date, _ = article_images(source, article_url, listing.scope)
+                if direct_url:
+                    images, article_date, _, article_title = read_article(source, article_url, listing.scope, single_only=True)
+                    if article_date:
+                        try:
+                            published = datetime.fromisoformat(article_date)
+                        except ValueError:
+                            article_date = None
+                        else:
+                            if published.tzinfo is None:
+                                published = published.replace(tzinfo=SOURCE_TIMEZONE)
+                            article_date = published.astimezone(SOURCE_TIMEZONE).isoformat()
+                    entry["title"] = article_title or title
+                else:
+                    images, article_date, _ = article_images(source, article_url, listing.scope)
                 entry["published_at"] = listing.published_at or article_date
             except StopScan as error:
                 yield {"type": "fatal", "message": str(error)}

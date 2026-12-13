@@ -12,8 +12,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import requests
 from flask import Flask, Response, jsonify, render_template, request, send_file
 from waitress import serve
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN
+from notice_upload import UPLOAD_LIMIT, read_notice_upload
 from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS, ScanError
 from scan_jobs import ScanJobs
 from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, scan, source_url
@@ -29,7 +31,7 @@ MAX_FALLBACKS = 3
 SCAN_HEARTBEAT_SECONDS = 10
 scan_jobs = ScanJobs()
 PROJECT_FILES = (
-    "app.py", "scanner.py", "scan_jobs.py", "ocr.py", "tender_import.py", "tender_excel.py", "tender_scope.py",
+    "app.py", "scanner.py", "scan_jobs.py", "notice_upload.py", "ocr.py", "tender_import.py", "tender_excel.py", "tender_scope.py",
     "organization_reference.py", "organization_reference.json", "organization_links.py", "organization_directory.json",
     "applicant_eligibility.py", "tender_sectors.py", "tender_description.py", "requirements.txt", "README.md",
     "templates/index.html", "static/app.css", "static/app.js",
@@ -42,7 +44,7 @@ def home():
         "index.html", category_url=CATEGORY_URL, max_pages=MAX_PAGES, max_start_page=MAX_START_PAGE,
         providers=PROVIDERS, default_provider=DEFAULT_PROVIDER, structured_model=GEMINI_STRUCTURED_MODEL,
         structured_providers=STRUCTURED_PROVIDERS, max_fallbacks=MAX_FALLBACKS,
-        today=datetime.now(SOURCE_TIMEZONE).date().isoformat(),
+        today=datetime.now(SOURCE_TIMEZONE).date().isoformat(), upload_limit=UPLOAD_LIMIT,
     )
 
 
@@ -188,7 +190,7 @@ def parse_publication_date(value):
     return day
 
 
-def scan_events(data, *, cancelled=None):
+def scan_events(data, *, cancelled=None, upload=None):
     if not isinstance(data, dict):
         raise ValueError("بيانات الطلب مش صالحة.")
     mode = data.get("mode", "raw")
@@ -218,6 +220,20 @@ def scan_events(data, *, cancelled=None):
         used_keys.add(key)
 
     provider, key = credentials[0]
+    if upload is not None or "direct_url" in data:
+        if any(field in data for field in ("publication_date", "notice_url", "start_page", "page_count")):
+            raise ValueError("اختاري طريقة فحص واحدة.")
+        if upload is not None:
+            if "direct_url" in data:
+                raise ValueError("اختاري رفع ملف أو رابط إعلان.")
+            return scan(key, 1, 1, provider, mode, credentials[1:], upload=upload, cancelled=cancelled)
+        selected = data["direct_url"]
+        if (not isinstance(selected, str) or len(selected) > 2048
+                or not selected.startswith(("https://", "http://"))
+                or not (direct_url := source_url(CATEGORY_URL, selected))):
+            raise ValueError("حطي رابط صفحة إعلان من Hot Information.")
+        return scan(key, 1, 1, provider, mode, credentials[1:], direct_url=direct_url, cancelled=cancelled)
+
     publication_date = data.get("publication_date")
     notice_url = None
     if "notice_url" in data:
@@ -243,10 +259,30 @@ def scan_events(data, *, cancelled=None):
     return scan(key, start_page, page_count, provider, mode, credentials[1:], cancelled=cancelled)
 
 
+def read_scan_request(*, cancelled=None):
+    if request.mimetype != "multipart/form-data":
+        return scan_events(request.get_json(silent=True), cancelled=cancelled)
+
+    request.max_content_length = UPLOAD_LIMIT + 32 * 1024
+    file = request.files.get("notice_file")
+    if not file:
+        raise ValueError("اختاري ملف الإعلان الأول.")
+    try:
+        data = json.loads(request.form.get("settings", ""))
+    except (ValueError, RecursionError):
+        raise ValueError("بيانات طلب الفحص مش صالحة.") from None
+    return scan_events(data, cancelled=cancelled, upload=read_notice_upload(file))
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def request_too_large(_error):
+    return {"error": "حجم الطلب أكبر من الحد المسموح."}, 413
+
+
 @app.post("/api/scan")
 def start_scan():
     try:
-        events = scan_events(request.get_json(silent=True))
+        events = read_scan_request()
     except ValueError as error:
         return {"error": str(error)}, 400
     return Response(stream_scan(events), content_type="application/x-ndjson; charset=utf-8", headers={
@@ -285,7 +321,7 @@ def scan_job(job_id):
     if request.method == "POST":
         cancelled = Event()
         try:
-            events = scan_events(request.get_json(silent=True), cancelled=cancelled)
+            events = read_scan_request(cancelled=cancelled)
         except ValueError as error:
             return scan_job_response({"error": str(error)}, 400)
         if not scan_jobs.start(job_id, events, cancelled=cancelled):

@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#091513">
   <title>فاحص المناقصات | Hot Information</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=13) }}">
-  <script defer src="{{ url_for('static', filename='app.js', v=22) }}"></script>
+  <script defer src="{{ url_for('static', filename='app.js', v=23) }}"></script>
 </head>
 <body>
   <header class="site-header">
@@ -82,11 +82,22 @@
             </div>
           </template>
           <div class="field">
-            <label for="scan-by">اختيار الإعلانات</label>
+            <label for="scan-by">طريقة الفحص</label>
             <select id="scan-by">
               <option value="date">حسب تاريخ النشر</option>
+              <option value="url">رابط إعلان</option>
+              <option value="file">رفع ملف إعلان</option>
               <option value="pages">حسب رقم الصفحة</option>
             </select>
+          </div>
+          <div class="field" id="url-fields" hidden>
+            <label for="direct-url">رابط صفحة الإعلان على Hot Information</label>
+            <input id="direct-url" type="url" dir="ltr" maxlength="2048" placeholder="https://hotinformation.news/…" disabled>
+          </div>
+          <div class="field" id="upload-fields" hidden>
+            <label for="notice-file">ملف الإعلان</label>
+            <input id="notice-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" data-max-bytes="{{ upload_limit }}" aria-describedby="upload-hint" disabled>
+            <span id="upload-hint" class="hint">PDF أو صورة JPG أو PNG أو WebP، بحد أقصى 12 ميجابايت.</span>
           </div>
           <div class="field" id="date-fields">
             <label for="publication-date">تاريخ النشر</label>

@@ -187,3 +187,13 @@ def with_image_source(row, image_url, article_url):
         AGGREGATOR_COLUMN: article_url,
         DOCUMENT_NAMES_COLUMN: f"إعلان {organization}" if organization else filename,
     }
+
+
+def with_upload_source(row, filename, page):
+    return {
+        **row,
+        DOCUMENTS_COLUMN: "",
+        SOURCE_COLUMN: filename,
+        AGGREGATOR_COLUMN: "",
+        DOCUMENT_NAMES_COLUMN: f"{filename} · صفحة {page}" if page else filename,
+    }

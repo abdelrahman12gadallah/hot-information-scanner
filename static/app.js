@@ -21,6 +21,10 @@ const showDateNotices = document.querySelector("#show-date-notices");
 const dateScope = document.querySelector("#date-scope");
 const noticeFields = document.querySelector("#notice-fields");
 const selectedNotice = document.querySelector("#selected-notice");
+const urlFields = document.querySelector("#url-fields");
+const directUrl = document.querySelector("#direct-url");
+const uploadFields = document.querySelector("#upload-fields");
+const noticeFile = document.querySelector("#notice-file");
 const pageFields = document.querySelector("#page-fields");
 const pageHint = document.querySelector("#page-hint");
 const startingPage = document.querySelector("#start-page");
@@ -126,14 +130,23 @@ updateProvider();
 
 function updateScanSelection() {
   const byDate = scanBy.value === "date";
+  const byPages = scanBy.value === "pages";
+  const byUrl = scanBy.value === "url";
+  const byFile = scanBy.value === "file";
   const singleNotice = byDate && dateScope.value === "notice";
   dateFields.hidden = !byDate;
-  pageFields.hidden = pageHint.hidden = byDate;
+  pageFields.hidden = pageHint.hidden = !byPages;
+  urlFields.hidden = !byUrl;
+  uploadFields.hidden = !byFile;
+  directUrl.disabled = !byUrl || submit.disabled;
+  noticeFile.disabled = !byFile || submit.disabled;
+  directUrl.required = byUrl;
+  noticeFile.required = byFile;
   publicationDate.disabled = dateScope.disabled = !byDate || submit.disabled;
   noticeFields.hidden = !singleNotice;
   selectedNotice.required = singleNotice;
   selectedNotice.disabled = !singleNotice || submit.disabled || archiveDate !== publicationDate.value;
-  startingPage.disabled = pageCount.disabled = byDate || submit.disabled;
+  startingPage.disabled = pageCount.disabled = !byPages || submit.disabled;
   dateHint.textContent = publicationDate.value
     ? `${formattedDate(publicationDate.value)} · توقيت القاهرة`
     : "اختاري تاريخ النشر بتوقيت القاهرة.";
@@ -164,6 +177,10 @@ function changeDateSelection() {
 }
 
 scanBy.addEventListener("change", changeDateSelection);
+noticeFile.addEventListener("change", () => {
+  const tooLarge = noticeFile.files[0]?.size > Number(noticeFile.dataset.maxBytes);
+  noticeFile.setCustomValidity(tooLarge ? "الحد الأقصى لملف الإعلان 12 ميجابايت." : "");
+});
 publicationDate.addEventListener("input", changeDateSelection);
 dateScope.addEventListener("change", changeDateSelection);
 updateScanSelection();
@@ -372,7 +389,14 @@ function applyEvent(event) {
       const {type, ...metadata} = event;
       Object.assign(report, metadata);
       stopScan.hidden = !metadata.can_stop;
-      if (metadata.publication_date) {
+      if (metadata.direct_url) {
+        scanBy.value = "url";
+        directUrl.value = metadata.direct_url;
+        updateScanSelection();
+      } else if (metadata.upload_name) {
+        scanBy.value = "file";
+        updateScanSelection();
+      } else if (metadata.publication_date) {
         scanBy.value = "date";
         publicationDate.value = metadata.publication_date;
         dateScope.value = metadata.notice_url ? "notice" : "day";
@@ -529,9 +553,9 @@ async function requestScan(body) {
     try {
       const response = await fetch(url, {
         method: body ? "POST" : "GET",
-        headers: body ? {"Content-Type": "application/json"} : {},
+        headers: typeof body === "string" ? {"Content-Type": "application/json"} : {},
         cache: "no-store",
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(body instanceof FormData ? 45000 : 12000),
         body,
       });
       if (response.redirected || response.status === 401 || response.status === 403) {
@@ -610,9 +634,11 @@ form.addEventListener("submit", (event) => {
   if (submit.disabled) return;
 
   const mode = selectedMode();
-  const selection = scanBy.value === "date"
-    ? {publication_date: publicationDate.value}
-    : {start_page: Number(startingPage.value), page_count: Number(pageCount.value)};
+  const byFile = scanBy.value === "file";
+  let selection = {};
+  if (scanBy.value === "date") selection = {publication_date: publicationDate.value};
+  if (scanBy.value === "pages") selection = {start_page: Number(startingPage.value), page_count: Number(pageCount.value)};
+  if (scanBy.value === "url") selection = {direct_url: directUrl.value.trim()};
   if (selection.publication_date && dateScope.value === "notice") {
     if (archiveDate !== publicationDate.value || !selectedNotice.value) {
       updateStatus("اختاري إعلان من قائمة إعلانات اليوم الأول.", true);
@@ -620,7 +646,7 @@ form.addEventListener("submit", (event) => {
     }
     selection.notice_url = selectedNotice.value;
   }
-  const body = JSON.stringify({
+  const settings = JSON.stringify({
     provider: providerInput.value,
     mode,
     api_key: keyInput.value.trim(),
@@ -630,6 +656,13 @@ form.addEventListener("submit", (event) => {
     })),
     ...selection,
   });
+  let body = settings;
+  if (byFile) {
+    if (!noticeFile.files[0]) return;
+    body = new FormData();
+    body.append("settings", settings);
+    body.append("notice_file", noticeFile.files[0]);
+  }
   resetResults(mode);
   const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
   scanJob = {id, after: 0};
