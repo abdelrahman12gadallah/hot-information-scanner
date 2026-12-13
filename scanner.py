@@ -208,6 +208,13 @@ def archive_notices(posts):
     ]
 
 
+def upload_url(base, value):
+    link = source_url(base, value)
+    if link and unquote(urlsplit(link).path).startswith("/wp-content/uploads/"):
+        return link
+    return None
+
+
 def article_images(session, url, scope):
     data, url, _ = get_source(session, url, HTML_LIMIT)
     page = BeautifulSoup(data, "html.parser", from_encoding="utf-8")
@@ -219,15 +226,27 @@ def article_images(session, url, scope):
     if has_auction(*headings):
         scope = MIXED
 
+    attachments = {}
+    for anchor in root.select(".entry-content a[href]"):
+        link = upload_url(url, anchor["href"])
+        if link and re.search(r"\.(?:jpe?g|png|webp|gif|bmp|tiff?)$", urlsplit(link).path, re.I):
+            attachments[id(anchor)] = link
+
     images = {}
     for image in root.select("img.single-featured-image, img.wp-post-image, .entry-content img, .wp-block-image img, img.alignnone, img.aligncenter"):
-        link = source_url(url, image.get("data-lazy-src") or image.get("data-src") or image.get("src"))
-        if link and unquote(urlsplit(link).path).startswith("/wp-content/uploads/"):
+        anchor = image.find_parent("a", href=True)
+        link = attachments.pop(id(anchor), None) if anchor else None
+        if not link:
+            link = next((upload for attribute in ("data-lazy-src", "data-src", "src")
+                         if (upload := upload_url(url, image.get(attribute)))), None)
+        if link:
             images[link] = None
+    for link in attachments.values():
+        images[link] = None
     if not images:
         meta = page.find("meta", property="og:image")
-        link = source_url(url, meta.get("content")) if meta else None
-        if link and unquote(urlsplit(link).path).startswith("/wp-content/uploads/"):
+        link = upload_url(url, meta.get("content")) if meta else None
+        if link:
             images[link] = None
     if not images:
         raise ScanError("ملقيتش صورة إعلان في الصفحة.")

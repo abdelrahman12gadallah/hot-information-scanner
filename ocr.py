@@ -15,7 +15,7 @@ from tender_description import (
     format_export_descriptions,
 )
 from tender_import import REQUIRED_TITLE, import_schema, normalize_import_row
-from tender_scope import INCLUDED_TYPES, is_in_scope_row
+from tender_scope import AUCTION, INCLUDED_TYPES, is_in_scope_row, scope_text
 from tender_sectors import SECTOR_COLUMN, SECTOR_PROMPT
 
 DEFAULT_PROVIDER = "gemini"
@@ -318,9 +318,12 @@ def extract_opportunities(session, api_key, image, mime_type, *, provider="gemin
         else:
             if attempt:
                 if partial:
-                    recovered = len(result["opportunities"])
-                    previous = len(partial["opportunities"])
-                    if recovered <= previous or recovered < previous + len(partial["issues"]) and not result["issues"]:
+                    previous = {scope_text(item["title"]) for item in partial["opportunities"]}
+                    recovered = {scope_text(item["title"]) for item in result["opportunities"]}
+                    missing_rows = sum(issue.startswith("العملية ") for issue in partial["issues"])
+                    if (not previous.issubset(recovered)
+                            or (not result["issues"] and len(result["opportunities"]) < len(partial["opportunities"]) + missing_rows)
+                            or (result["issues"] and len(result["opportunities"]) <= len(partial["opportunities"]))):
                         return partial
                 return result
             if not result["issues"]:
@@ -361,9 +364,10 @@ def parse_opportunities(text, provider, model):
 def prepare_opportunity(operation, entity, shared_description_fields, index):
     if not isinstance(operation, dict):
         raise IncompleteResponse("البيانات مش بصيغة عملية منظّمة.")
-    if operation.get("opportunity_type") not in INCLUDED_TYPES:
+    kind = operation.get("opportunity_type")
+    if kind == AUCTION:
         return None
-    if not is_in_scope_row(operation):
+    if kind not in INCLUDED_TYPES or not is_in_scope_row(operation):
         raise IncompleteResponse("نوع العملية المؤهلة مش واضح في البيانات المستخرجة.")
     if entity and not operation.get("Organization (Arabic)"):
         operation = {**operation, "Organization (Arabic)": entity}

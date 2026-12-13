@@ -1,12 +1,16 @@
+import io
 import json
 import unittest
 from datetime import date
 from threading import Event
 from unittest.mock import patch
 
+from openpyxl import load_workbook
+
 import app
+from ocr import extract_opportunities
 from scan_jobs import ScanJobs
-from scanner import TemporarySourceError, posts_published_on, read_source, scan
+from scanner import TemporarySourceError, article_images, posts_published_on, read_source, scan
 from tender_import import IMPORT_COLUMNS
 
 
@@ -79,6 +83,40 @@ class ScanFeaturesTests(unittest.TestCase):
         exported = app.app.test_client().post("/results.json", data={"report": json.dumps(rows)})
         self.assertEqual(exported.status_code, 200)
         self.assertEqual(len(exported.get_json()), 3)
+        excel = app.app.test_client().post("/results.xlsx", data={"report": json.dumps(rows)})
+        self.assertEqual(excel.status_code, 200)
+        with io.BytesIO(excel.data) as stream:
+            workbook = load_workbook(stream, read_only=True)
+            header, *data = workbook.active.values
+            workbook.close()
+            self.assertEqual(header, IMPORT_COLUMNS)
+            self.assertEqual([record[0] for record in data], [row[IMPORT_COLUMNS[0]] for row in exported.get_json()])
+
+    def test_article_downloads_linked_originals_and_handles_unusable_lazy_links(self):
+        site = "https://hotinformation.news"
+        html = """<main><article class="type-post"><div class="entry-content">
+          <a href="/wp-content/uploads/original.jpg"><img src="/wp-content/uploads/original-150x150.jpg"></a>
+          <img data-lazy-src="https://other.example/photo.jpg" src="/wp-content/uploads/second.jpg">
+          <a href="/wp-content/uploads/attachment.png">صورة الإعلان</a>
+        </div></article></main>"""
+        with patch("scanner.get_source", return_value=(html.encode(), site, "text/html")):
+            images, _, _ = article_images(None, site, "mixed")
+        self.assertEqual(images, [f"{site}/wp-content/uploads/{name}" for name in
+                                  ("original.jpg", "second.jpg", "attachment.png")])
+
+    def test_retry_clears_unreadable_notice_when_the_same_operation_is_fully_read(self):
+        operation = {"opportunity_type": "tender", "Tender Title(required)": "Public Tender — supplies",
+                     "Title (Arabic)": "مناقصة عامة للتوريد", "Eligible Applicant Category": "Company",
+                     "Sectors": "Trade & Tourism", "export_description_fields": [
+                         {"label": "النوع", "value": "مناقصة عامة", "value_en": "Public Tender"},
+                     ]}
+        replies = [json.dumps({"image_status": status, "entity_name": "", "opportunities": [operation]})
+                   for status in ("needs_review", "readable")]
+        with patch("ocr.gemini_opportunities_text", side_effect=replies) as model, patch("ocr.sleep"):
+            result = extract_opportunities(None, "fixture", b"image", "image/jpeg")
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(len(result["opportunities"]), 1)
 
     def test_temporary_image_failure_retries_before_succeeding(self):
         expected = (b"image", "https://hotinformation.news/wp-content/uploads/image.jpg", "image/jpeg", {})
