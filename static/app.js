@@ -466,6 +466,9 @@ function applyEvent(event) {
       progress.value = event.current;
       updateStatus(`جاري فحص إعلان ${number.format(event.current)} من ${number.format(report.summary.articles)} · ${event.title}`);
       break;
+    case "provider_wait":
+      updateStatus(`${event.reason} هنستنى ${number.format(event.seconds)} ثانية قبل المحاولة الجاية.`);
+      break;
     case "failover":
       updateStatus(`${event.reason} جاري المحاولة بالمزوّد رقم ${number.format(event.position)} · ${event.provider}.`);
       break;

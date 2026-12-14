@@ -1,6 +1,7 @@
 import json
 import re
 from datetime import datetime, time, timedelta, timezone
+from math import ceil
 from time import monotonic, sleep
 from urllib.parse import unquote, urlencode, urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -12,7 +13,7 @@ from amendments import merge_amendment_row, original_day, select_original
 from notice_upload import upload_images
 from organization_reference import organization_name_key
 from ocr import (
-    GEMINI_STRUCTURED_MODEL, IMAGE_PAUSE_SECONDS, PROVIDERS, STRUCTURED_PROVIDERS, ScanError, StopScan,
+    GEMINI_MODEL, GEMINI_STRUCTURED_MODEL, IMAGE_PAUSE_SECONDS, PROVIDERS, STRUCTURED_PROVIDERS, ScanError, StopScan,
     TemporaryProviderError, extract_opportunities, recognize,
 )
 from tender_import import with_image_source, with_upload_source
@@ -32,6 +33,9 @@ MAX_START_PAGE = 100_000
 SOURCE_HOSTS = {"hotinformation.news", "www.hotinformation.news"}
 HTML_LIMIT = 3 * 1024 * 1024
 IMAGE_LIMIT = 6 * 1024 * 1024
+SCAN_RETRY_DELAYS = (6,)
+RECHECK_RETRY_DELAYS = (10, 25)
+MAX_COOLDOWN_WAIT_SECONDS = 90
 
 
 class ScanCancelled(Exception):
@@ -266,87 +270,95 @@ def article_images(session, url, scope):
 
 
 class OCRChain:
-    def __init__(self, credentials, structured, *, cancelled=None):
+    def __init__(self, credentials, structured, *, cancelled=None, retry_delays=SCAN_RETRY_DELAYS):
         self.credentials = credentials
         self.structured = structured
         self.cancelled = cancelled
+        self.retry_delays = retry_delays
         self.supports_mixed = any(provider in STRUCTURED_PROVIDERS for provider, _ in credentials)
         self.active = 0
         self.blocked = set()
         self.retry_at = {}
         self.errors = {}
-        self.models = [
-            GEMINI_STRUCTURED_MODEL if structured and provider == "gemini" else PROVIDERS[provider].model
-            for provider, _ in credentials
-        ]
 
-    def ready(self, index):
-        return index not in self.blocked and monotonic() >= self.retry_at.get(index, 0)
+    def model_for(self, index, *, structured, alternate=False):
+        provider, _ = self.credentials[index]
+        if provider == "gemini" and structured:
+            return GEMINI_MODEL if alternate else GEMINI_STRUCTURED_MODEL
+        return PROVIDERS[provider].model
+
+    def read_route(self, session, index, image, mime_type, mixed, use_alternate_model):
+        provider, key = self.credentials[index]
+        structured = self.structured or mixed
+        model = self.model_for(index, structured=structured, alternate=use_alternate_model)
+        if structured:
+            extraction = extract_opportunities(
+                session, key, image, mime_type, provider=provider, model=model,
+                wait=lambda seconds: scan_wait(seconds, self.cancelled),
+            )
+            model = extraction["ocr_model"]
+            issues = extraction.get("issues", [])
+            if self.structured:
+                status = "partial" if issues else "ok" if extraction["opportunities"] else "no_opportunities"
+                result = dict(extraction, status=status)
+            else:
+                text = "\n\n".join(operation["cell_text"] for operation in extraction["opportunities"])
+                result = {"text": text, "issues": issues, "status": "partial" if issues else "ok" if text else "no_text"}
+        else:
+            text = recognize(session, provider, key, image, mime_type)
+            if has_auction(text):
+                raise ScanError("النص المستخرج شمل جزء مزايدة. استخدم الاستخراج المنظّم لفصل العمليات.")
+            if not text:
+                raise ScanError("الصورة ما اتقرتش. راجعها أو جرّب مزوّد تاني.")
+            if not classify_listing(text):
+                raise ScanError("نوع العملية مش واضح في النص. راجع الصورة أو استخدم الاستخراج المنظّم.")
+            result = {"text": text, "status": "ok"}
+        return dict(result, ocr_provider=provider, ocr_model=model, ocr_route=index + 1)
 
     def read_image(self, session, image, mime_type, *, mixed=False):
         order = [self.active, *[index for index in range(len(self.credentials)) if index != self.active]]
         if mixed:
             order = [index for index in order if self.credentials[index][0] in STRUCTURED_PROVIDERS]
-        available = [index for index in order if index not in self.blocked]
-        if available and not any(self.ready(index) for index in available):
-            remaining = min(self.retry_at[index] for index in available) - monotonic()
-            if 0 < remaining <= 10:
-                scan_wait(remaining, self.cancelled)
+        pending = dict.fromkeys((index for index in order if index not in self.blocked), 0)
+        previous_route = None
         previous_error = None
-        for index in order:
-            if not self.ready(index):
-                continue
-            provider, key = self.credentials[index]
-            if previous_error is not None:
-                yield {
-                    "type": "failover",
-                    "provider": PROVIDERS[provider].label,
-                    "position": index + 1,
-                    "reason": str(previous_error),
-                }
-                scan_wait(IMAGE_PAUSE_SECONDS, self.cancelled)
+        while pending:
+            now = monotonic()
+            index = min(pending, key=lambda index: max(0, self.retry_at.get(index, 0) - now))
+            remaining = self.retry_at.get(index, 0) - now
+            if remaining > MAX_COOLDOWN_WAIT_SECONDS:
+                break
+            if remaining > 0:
+                yield {"type": "provider_wait", "seconds": ceil(remaining), "reason": str(self.errors[index])}
+                scan_wait(remaining, self.cancelled)
+            provider, _ = self.credentials[index]
+            if previous_route is not None and index != previous_route:
+                yield {"type": "failover", "provider": PROVIDERS[provider].label,
+                       "position": index + 1, "reason": str(previous_error)}
+                if remaining <= 0:
+                    scan_wait(IMAGE_PAUSE_SECONDS, self.cancelled)
+            attempt = pending.pop(index)
+            previous_route = index
             try:
-                if self.structured or mixed:
-                    extraction = extract_opportunities(
-                        session, key, image, mime_type, provider=provider, model=self.models[index],
-                        model_fallback=len(self.credentials) == 1,
-                    )
-                    self.models[index] = extraction["ocr_model"]
-                    if self.structured:
-                        status = "partial" if extraction.get("issues") else "ok" if extraction["opportunities"] else "no_opportunities"
-                        result = dict(extraction, status=status)
-                    else:
-                        text = "\n\n".join(operation["cell_text"] for operation in extraction["opportunities"])
-                        issues = extraction.get("issues", [])
-                        result = {"text": text, "issues": issues, "status": "partial" if issues else "ok" if text else "no_text"}
-                else:
-                    text = recognize(session, provider, key, image, mime_type, retry_transient=len(self.credentials) == 1)
-                    if has_auction(text):
-                        raise ScanError("النص المستخرج شمل جزء مزايدة. استخدم الاستخراج المنظّم لفصل العمليات.")
-                    if not text:
-                        raise ScanError("الصورة ما اتقرتش. راجعها أو جرّب مزوّد تاني.")
-                    if not classify_listing(text):
-                        raise ScanError("نوع العملية مش واضح في النص. راجع الصورة أو استخدم الاستخراج المنظّم.")
-                    result = {"text": text, "status": "ok"}
+                result = self.read_route(session, index, image, mime_type, mixed, use_alternate_model=attempt % 2 == 1)
             except ScanError as error:
                 previous_error = self.errors[index] = error
                 if isinstance(error, StopScan):
                     self.blocked.add(index)
                 elif isinstance(error, TemporaryProviderError):
-                    delay = max(error.retry_after, 10 if len(self.credentials) > 1 else 0)
-                    if delay:
-                        self.retry_at[index] = monotonic() + delay
+                    delay = self.retry_delays[min(attempt, len(self.retry_delays) - 1)]
+                    self.retry_at[index] = monotonic() + max(error.retry_after, delay)
+                    if attempt < len(self.retry_delays):
+                        pending[index] = attempt + 1
                 continue
-
             self.active = index
             self.errors.pop(index, None)
-            return dict(result, ocr_provider=provider, ocr_model=self.models[index], ocr_route=index + 1)
+            self.retry_at.pop(index, None)
+            return result
 
-        if len(self.credentials) == 1 and previous_error is not None:
-            raise previous_error
-        details = " / ".join(
-            f"{index + 1}. {error}" for index, error in self.errors.items()
-        )
+        if len(order) == 1 and order[0] in self.errors:
+            raise self.errors[order[0]]
+        details = " / ".join(f"{index + 1}. {self.errors[index]}" for index in order if index in self.errors)
         if not any(index not in self.blocked for index in order):
             raise StopScan(f"كل المزوّدين المضافين غير متاحين حاليًا. {details}".strip())
         raise ScanError(f"المزوّدون ما قدروش يكمّلوا فحص الصورة. {details}".strip())
@@ -430,7 +442,7 @@ def read_original_rows(source, session, chain, url, history):
     if url in history:
         return history[url]
     images, _, _, _ = read_article(source, url, "unverified", single_only=True)
-    original_chain = OCRChain(chain.credentials, True, cancelled=chain.cancelled)
+    original_chain = OCRChain(chain.credentials, True, cancelled=chain.cancelled, retry_delays=chain.retry_delays)
     rows = []
     for image_url in images:
         scan_wait(IMAGE_PAUSE_SECONDS, chain.cancelled)
@@ -519,7 +531,7 @@ def retry_inputs(session, target, upload):
 
 
 def retry_scan(credentials, mode, targets, upload, cancelled):
-    chain = OCRChain(credentials, mode == "structured", cancelled=cancelled)
+    chain = OCRChain(credentials, mode == "structured", cancelled=cancelled, retry_delays=RECHECK_RETRY_DELAYS)
     reread = {}
     history = {}
     previous_request = False
@@ -593,7 +605,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
         "type": "start",
         "source": direct_url or (None if upload is not None else CATEGORY_URL),
         "ocr_provider": provider,
-        "ocr_model": chain.models[0],
+        "ocr_model": chain.model_for(0, structured=structured),
         "mode": mode,
         "can_stop": cancelled is not None,
         "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

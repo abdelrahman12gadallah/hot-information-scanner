@@ -1,15 +1,17 @@
 import io
 import json
 import unittest
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
 
 import pymupdf
+from requests import Response
 
 from app import app
-from ocr import ScanError
+from ocr import ScanError, TemporaryProviderError
 from scan_jobs import ScanJobs
-from scanner import reconcile_retry
+from scanner import OCRChain, ScanCancelled, reconcile_retry
 
 
 class RetryScanTests(unittest.TestCase):
@@ -55,6 +57,70 @@ class RetryScanTests(unittest.TestCase):
         self.assertEqual(replacement["target_id"], bad_result["result_id"])
         self.assertEqual(replacement["results"][0]["status"], "ok")
         self.assertNotEqual(replacement["target_id"], good_result["result_id"])
+
+    def test_retry_waits_for_gemini_and_recovers_only_the_failed_image(self):
+        site = "https://hotinformation.news"
+        good, bad = [f"{site}/wp-content/uploads/{name}.jpg" for name in ("good", "bad")]
+        clock = 100.0
+
+        def pause(seconds, _):
+            nonlocal clock
+            clock += seconds
+
+        def response(status, *, retry_after=None):
+            reply = Response()
+            reply.status_code = status
+            operation = {
+                "opportunity_type": "tender",
+                "Tender Title(required)": "Public Tender — supplies",
+                "Title (Arabic)": "مناقصة عامة للتوريد",
+                "Eligible Applicant Category": "Company",
+                "applicant_evidence": [{"category": "Company", "basis": "commercial_scope", "quote": "supplies"}],
+                "Sectors": ["General Goods & Supplies"],
+                "sector_evidence": [{"sector": "General Goods & Supplies", "quote": "supplies"}],
+                "export_description_fields": [{"label": "النوع", "value": "مناقصة عامة", "value_en": "Public Tender"}],
+            }
+            content = json.dumps({"entity_name": "", "image_status": "readable", "opportunities": [operation]})
+            body = {"candidates": [{"content": {"parts": [{"text": content}]}}]}
+            reply._content = json.dumps(body).encode()
+            if retry_after is not None:
+                reply.headers["Retry-After"] = str(retry_after)
+            return reply
+
+        upstream = [response(200), response(503), response(503),
+                    response(503, retry_after=14), response(503), response(200)]
+        initial = {"api_key": "fixture", "provider": "gemini", "mode": "structured", "direct_url": f"{site}/notice/"}
+        with (patch("scanner.read_article", return_value=([good, bad], None, "tender", "Notice")),
+              patch("scanner.get_source", return_value=(b"image", "", "image/jpeg")) as download,
+              patch("scanner.ScanSession.post", side_effect=upstream) as post,
+              patch("scanner.monotonic", side_effect=lambda: clock),
+              patch("scanner.scan_wait", side_effect=pause),
+              self.assertLogs("ocr", level="WARNING")):
+            self.assertEqual(self.client.post(self.job_path, json=initial).status_code, 202)
+            cursor, events = self.finished()
+            self.assertEqual([event["seconds"] for event in events if event["type"] == "provider_wait"], [6])
+            first, failed = [event["result"] for event in events if event["type"] == "result"]
+            self.assertEqual((first["status"], failed["status"]), ("ok", "error"))
+            retry = {"api_key": "fixture", "provider": "gemini", "retry_token": "e" * 32, "after": cursor}
+            self.assertEqual(self.client.post(self.job_path + "/retry", json=retry).status_code, 202)
+            _, events = self.finished(cursor)
+        self.assertEqual([event["seconds"] for event in events if event["type"] == "provider_wait"], [14, 25])
+        replacement, = [event for event in events if event["type"] == "retry_result"]
+        self.assertEqual(replacement["target_id"], failed["result_id"])
+        self.assertEqual(replacement["results"][0]["status"], "ok")
+        self.assertEqual([call.args[1] for call in download.call_args_list], [good, bad, bad])
+        self.assertEqual([call.kwargs["timeout"] for call in post.call_args_list], [(10, 180)] * 6)
+
+    def test_cancelled_wait_does_not_send_another_ocr_request(self):
+        cancelled = Event()
+        chain = OCRChain([("gemini", "fixture")], False, cancelled=cancelled)
+        with patch("scanner.recognize", side_effect=TemporaryProviderError("HTTP 503")) as ocr:
+            reading = chain.read_image(None, b"image", "image/jpeg")
+            self.assertEqual(next(reading)["type"], "provider_wait")
+            cancelled.set()
+            with self.assertRaises(ScanCancelled):
+                next(reading)
+        ocr.assert_called_once()
 
     def test_pdf_retry_reuses_upload_and_renders_only_failed_page(self):
         with pymupdf.open() as pdf:

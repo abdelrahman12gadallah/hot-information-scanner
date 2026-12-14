@@ -26,11 +26,10 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_STRUCTURED_MODEL = "gemini-3.6-flash"
 OPENROUTER_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 STRUCTURED_PROVIDERS = {"gemini", "openrouter"}
-IMAGE_PAUSE_SECONDS = 1
-MAX_PROVIDER_RETRY_SECONDS = 8
-OCR_CONNECT_TIMEOUT_SECONDS = 5
-OCR_READ_TIMEOUT_SECONDS = 55
-GEMINI_READ_TIMEOUT_SECONDS = 120
+IMAGE_PAUSE_SECONDS = 3
+OCR_CONNECT_TIMEOUT_SECONDS = 10
+OCR_READ_TIMEOUT_SECONDS = 90
+GEMINI_READ_TIMEOUT_SECONDS = 180
 logger = logging.getLogger(__name__)
 NO_TEXT = "[NO_TEXT]"
 TRANSCRIPTION_PROMPT = (
@@ -183,8 +182,9 @@ def request_ocr(session, provider, url, headers, body, *, model=None, read_timeo
             message = f"الاتصال بين السيرفر و{target} اتقطع أثناء طلب فحص الصورة."
         raise TemporaryProviderError(message) from None
 
-    if not isinstance(payload, dict):
-        raise ScanError(f"{label} رجّع استجابة غير متوقعة.")
+    response_is_object = isinstance(payload, dict)
+    if not response_is_object:
+        payload = {}
     raw_error = payload.get("error")
     error = raw_error if isinstance(raw_error, dict) else {}
     reasons = {detail.get("reason") for detail in (error.get("details") or []) if isinstance(detail, dict)}
@@ -201,7 +201,7 @@ def request_ocr(session, provider, url, headers, body, *, model=None, read_timeo
         else:
             message = f"وصلت للحد المسموح للطلبات في {label} (HTTP 429)."
         delay = provider_retry_delay(retry_after, error)
-        if 0 < delay <= MAX_PROVIDER_RETRY_SECONDS:
+        if delay > 0 or (provider == "openrouter" and (error.get("metadata") or {}).get("provider_name")):
             raise TemporaryProviderError(message, delay)
         raise StopScan(f"{message} جرّب بعد شوية أو استخدم مزوّد بديل.")
     if status == 402:
@@ -217,6 +217,8 @@ def request_ocr(session, provider, url, headers, body, *, model=None, read_timeo
         )
     if status != 200 or raw_error:
         raise ScanError(f"{label} مقدرش يعالج الصورة (HTTP {status}).")
+    if not response_is_object:
+        raise ScanError(f"{label} رجّع استجابة غير متوقعة.")
     return payload
 
 
@@ -289,7 +291,8 @@ def recognize_gemini(session, api_key, image, mime_type):
     })
 
 
-def extract_opportunities(session, api_key, image, mime_type, *, provider="gemini", model=GEMINI_STRUCTURED_MODEL, model_fallback=True):
+def extract_opportunities(session, api_key, image, mime_type, *, provider="gemini", model=GEMINI_STRUCTURED_MODEL, wait=None):
+    wait = wait or sleep
     if mime_type not in MODEL_IMAGE_TYPES:
         raise ScanError(f"صيغة الصورة مش مدعومة مع {PROVIDERS[provider].label}.")
     encoded = base64.b64encode(image).decode("ascii")
@@ -316,15 +319,7 @@ def extract_opportunities(session, api_key, image, mime_type, *, provider="gemin
                 raise
             if error.truncated:
                 retry_tokens = 24576
-            sleep(IMAGE_PAUSE_SECONDS)
-        except TemporaryProviderError as error:
-            if partial:
-                return partial
-            if attempt or not model_fallback or error.retry_after > MAX_PROVIDER_RETRY_SECONDS:
-                raise
-            sleep(max(2, error.retry_after))
-            if provider == "gemini" and model == GEMINI_STRUCTURED_MODEL:
-                model = GEMINI_MODEL
+            wait(IMAGE_PAUSE_SECONDS)
         except ScanError:
             if partial:
                 return partial
@@ -343,7 +338,7 @@ def extract_opportunities(session, api_key, image, mime_type, *, provider="gemin
             if not result["issues"]:
                 return result
             partial = result
-            sleep(IMAGE_PAUSE_SECONDS)
+            wait(IMAGE_PAUSE_SECONDS)
 
 
 def parse_opportunities(text, provider, model):
@@ -491,18 +486,12 @@ def openrouter_image_text(session, api_key, image, mime_type, *, structured=Fals
     return text.strip()
 
 
-def recognize(session, provider, api_key, image, mime_type, *, retry_transient=False):
+def recognize(session, provider, api_key, image, mime_type):
     encoded = base64.b64encode(image).decode("ascii")
     if provider == "google_cloud_vision":
         return recognize_vision(session, api_key, encoded)
     if mime_type not in MODEL_IMAGE_TYPES:
         raise ScanError(f"صيغة الصورة مش مدعومة مع {PROVIDERS[provider].label}.")
     adapter = recognize_gemini if provider == "gemini" else openrouter_image_text
-    try:
-        text = adapter(session, api_key, encoded, mime_type)
-    except TemporaryProviderError as error:
-        if not retry_transient or error.retry_after > MAX_PROVIDER_RETRY_SECONDS:
-            raise
-        sleep(max(2, error.retry_after))
-        text = adapter(session, api_key, encoded, mime_type)
+    text = adapter(session, api_key, encoded, mime_type)
     return "" if text == NO_TEXT else text
