@@ -21,6 +21,13 @@ PUBLISHER_DOMAINS = {
     "hotinformation.news", "etenders.gov.eg",
     "gcsbudgeting.digitalegypt.gov.eg", "gcsbudeting.digitalegypt.gov.eg",
 }
+SOCIAL_DOMAINS = {
+    "facebook.com", "fb.com", "fb.me", "instagram.com", "linkedin.com", "lnkd.in",
+    "twitter.com", "x.com", "t.co", "youtube.com", "youtu.be", "tiktok.com",
+    "threads.net", "threads.com", "whatsapp.com", "wa.me", "telegram.org", "t.me",
+    "snapchat.com", "pinterest.com", "reddit.com",
+}
+HIERARCHY_SEPARATOR = re.compile(r"\s*[–—]\s*|\s+-\s*|-\s+")
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
 DIRECTORY_OVERRIDES = {
     "Alexandria Water Company": {
@@ -73,7 +80,8 @@ def website_url(value):
     host = parsed.hostname or ""
     domain = host.removeprefix("www.")
     if (parsed.scheme not in ("http", "https") or parsed.netloc.casefold() != host
-            or not HOSTNAME.fullmatch(host) or domain in PUBLISHER_DOMAINS
+            or not HOSTNAME.fullmatch(host)
+            or any(domain == blocked or domain.endswith("." + blocked) for blocked in PUBLISHER_DOMAINS | SOCIAL_DOMAINS)
             or host.endswith((".localhost", ".local", ".internal", ".test", ".example", ".invalid"))):
         return ""
     return urlunsplit((parsed.scheme, host, parsed.path or "/", parsed.query, ""))
@@ -170,9 +178,7 @@ def enrich_organization(row):
         row["Organization"] = name
         if record.get("arabic_name"):
             row["Organization (Arabic)"] = record["arabic_name"]
-    parent = DIRECTORY.get(record.get("parent"), {})
     homepage = website_url(record.get("website"))
-    parent_site = website_url(parent.get("website"))
     printed = website_url(row.get(LINK_COLUMN))
     # A generic link in a notice does not establish ownership of that domain.
     same_issuer = homepage and printed and website_domain(homepage) == website_domain(printed)
@@ -183,13 +189,37 @@ def enrich_organization(row):
         if url and (reachable := checked_website(url, interval)):
             row[LINK_COLUMN] = reachable
             return
-    if printed and not same_issuer and website_domain(printed) != website_domain(parent_site):
-        issuer_keys = tuple(sorted({
-            key for candidate in (row.get("Organization"), row.get("Organization (Arabic)"), *record.get("aliases", ()))
-            if (key := organization_name_key(candidate or ""))
-        }))
+    parent_names = []
+    seen = {name}
+    parent_name = record.get("parent")
+    while parent_name and parent_name not in seen:
+        parent_names.append(parent_name)
+        seen.add(parent_name)
+        parent_name = DIRECTORY.get(parent_name, {}).get("parent")
+
+    issuer_keys = set()
+    for label in ("Organization (Arabic)", "Organization"):
+        organization = row.get(label) or ""
+        issuer_keys.add(organization_name_key(organization))
+        components = HIERARCHY_SEPARATOR.split(organization)
+        if len(components) < 2:
+            continue
+        for component in components:
+            component_name = issuer_name(component, None)
+            if component_name and component_name not in seen:
+                parent_names.append(component_name)
+                seen.add(component_name)
+            elif not component_name or component_name == name:
+                issuer_keys.add(organization_name_key(component))
+    issuer_keys.update(organization_name_key(alias) for alias in record.get("aliases", ()))
+    parent_sites = [website_url(DIRECTORY.get(parent_name, {}).get("website")) for parent_name in parent_names]
+
+    if printed and not same_issuer and website_domain(printed) not in {website_domain(site) for site in parent_sites}:
+        issuer_keys = tuple(sorted(issuer_keys - {""}))
         if reachable := checked_printed_website(printed, issuer_keys, interval):
             row[LINK_COLUMN] = reachable
             return
-    if parent_site:
-        row[LINK_COLUMN] = checked_website(parent_site, interval)
+    for site in dict.fromkeys(parent_sites):
+        if site and (reachable := checked_website(site, interval)):
+            row[LINK_COLUMN] = reachable
+            return

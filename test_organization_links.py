@@ -44,6 +44,26 @@ class OrganizationLinkTests(unittest.TestCase):
         self.assertEqual(self.resolve(cairo), [cairo])
         self.assertEqual(self.row[LINK_COLUMN], cairo)
 
+    def test_unknown_district_falls_back_to_cairo_in_either_order(self):
+        cairo = "https://cairo.gov.eg/"
+        for name in ("حي تجريبي -محافظة القاهرة", "محافظة القاهرة - حي تجريبي"):
+            self.row = {"Organization (Arabic)": name, LINK_COLUMN: "https://m.facebook.com/district"}
+            with patch("organization_links.checked_printed_website") as print_check:
+                self.assertEqual(self.resolve(cairo), [cairo])
+                print_check.assert_not_called()
+            self.assertEqual(self.row[LINK_COLUMN], cairo)
+            self.assertEqual(self.row["Organization (Arabic)"], name)
+
+    def test_verified_district_site_is_preferred_to_cairo(self):
+        district = "https://district-office.org/"
+        self.row = {"Organization (Arabic)": "حي تجريبي - محافظة القاهرة", LINK_COLUMN: district}
+        with (patch("organization_links.checked_printed_website", return_value=district) as print_check,
+              patch("organization_links.checked_website") as parent_check):
+            enrich_organization(self.row)
+        self.assertIn("حي تجريبي", print_check.call_args.args[1])
+        parent_check.assert_not_called()
+        self.assertEqual(self.row[LINK_COLUMN], district)
+
     def test_no_issuer_match_or_verified_site(self):
         self.assertIsNone(issuer_name("منظمة العمل الدولية", "UNDP"))
         self.row = {"Organization (Arabic)": "جهة غير معروفة", LINK_COLUMN: "https://hotinformation.news/a"}
@@ -59,7 +79,8 @@ class OrganizationLinkTests(unittest.TestCase):
 
     def test_invalid_and_cross_domain_redirect_links_are_rejected(self):
         for link in ("file:///etc/passwd", "https://127.0.0.1/", "https://alexwater.com.eg@other.org/",
-                     "https://other.org:8080/", "https://etenders.gov.eg/"):
+                     "https://other.org:8080/", "https://etenders.gov.eg/",
+                     "https://eg.linkedin.com/company/district", "https://www.instagram.com/district/"):
             self.assertEqual(website_url(link), "")
         checked_website.cache_clear()
         self.addCleanup(checked_website.cache_clear)
