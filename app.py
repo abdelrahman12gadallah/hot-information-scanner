@@ -22,7 +22,7 @@ from scanner import (
     CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, retry_scan, scan, source_url,
 )
 from tender_excel import build_tender_workbook
-from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
+from tender_import import AGGREGATOR_COLUMN, DOCUMENTS_COLUMN, IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
 from tender_scope import is_amendment_row, is_in_scope_row
 from tender_sectors import SECTOR_COLUMN
 
@@ -97,6 +97,8 @@ def import_rows(records, *, amendments_only=False):
         if is_in_scope_row(row):
             if amendments_only:
                 if is_amendment_row(row):
+                    links = [*row[DOCUMENTS_COLUMN].splitlines(), row[AGGREGATOR_COLUMN], row["Tender URL"]]
+                    row[DOCUMENTS_COLUMN] = "\n".join(dict.fromkeys(link for link in links if link))
                     rows.append(row)
                 continue
             if not row[APPLICANT_CATEGORY_COLUMN]:

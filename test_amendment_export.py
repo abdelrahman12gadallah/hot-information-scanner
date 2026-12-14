@@ -57,10 +57,13 @@ class AmendmentExportTests(unittest.TestCase):
         self.assertEqual(result[header.index("Tender Title(required)")], operation["Tender Title(required)"])
         self.assertIsNone(result[header.index("Eligible Applicant Category")])
         self.assertIsNone(result[header.index("Sectors")])
-        for label, url in (("Tender URL", ORIGINAL), ("Official Documents", IMAGE), ("Aggregator Link (invisible)", POST)):
+        for label, url in (("Tender URL", ORIGINAL), ("Aggregator Link (invisible)", POST)):
             cell = sheet.cell(row=2, column=header.index(label) + 1)
             self.assertEqual(cell.value, url)
             self.assertEqual(cell.hyperlink.target, url)
+        documents = sheet.cell(row=2, column=header.index("Official Documents") + 1)
+        self.assertEqual(documents.value.splitlines(), [IMAGE, POST, ORIGINAL])
+        self.assertEqual(documents.hyperlink.target, IMAGE)
 
     def test_postponement_can_be_identified_by_type_field(self):
         self.assertTrue(is_amendment_row({"Tender Title(required)": "Public Tender — microbus rental",

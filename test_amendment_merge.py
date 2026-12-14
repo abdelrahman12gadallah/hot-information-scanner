@@ -91,7 +91,7 @@ class AmendmentMergeTests(unittest.TestCase):
         header, values = list(workbook.active.values)
         row = dict(zip(header, values))
         self.assertEqual(header, IMPORT_COLUMNS)
-        self.assertEqual(row["Official Documents"], f"{IMAGE}\n{ORIGINAL_IMAGE}")
+        self.assertEqual(row["Official Documents"], f"{IMAGE}\n{ORIGINAL_IMAGE}\n{POST}\n{ORIGINAL_POST}")
         self.assertEqual(workbook.active.cell(2, header.index("Official Documents") + 1).hyperlink.target, IMAGE)
         self.assertEqual(row["Tender URL"], ORIGINAL_POST)
         self.assertEqual(row["Aggregator Link (invisible)"], POST)
