@@ -15,6 +15,10 @@ class ScanJob:
     events: list = field(default_factory=list)
     cancelled: Event = field(default_factory=Event)
     finished_at: float | None = None
+    mode: str = "raw"
+    upload: object = None
+    failures: dict = field(default_factory=dict)
+    retry_token: str | None = None
 
 
 class ScanJobs:
@@ -28,7 +32,7 @@ class ScanJobs:
             if job.finished_at is not None and job.finished_at <= cutoff:
                 del self.jobs[job_id]
 
-    def start(self, job_id, events, *, cancelled=None):
+    def start(self, job_id, events, *, cancelled=None, upload=None):
         with self.lock:
             self.prune()
             if job_id in self.jobs:
@@ -40,7 +44,7 @@ class ScanJobs:
                 completed = {key: job.finished_at for key, job in self.jobs.items() if job.finished_at is not None}
                 del self.jobs[min(completed, key=completed.get)]
 
-            job = ScanJob(cancelled=cancelled if cancelled is not None else Event())
+            job = ScanJob(cancelled=cancelled if cancelled is not None else Event(), upload=upload)
             self.jobs[job_id] = job
             try:
                 Thread(target=self.run, args=(job, events), daemon=True).start()
@@ -49,6 +53,35 @@ class ScanJobs:
                 logger.error("Could not start a scan worker")
                 return False
             return True
+
+    def retry(self, job_id, token, after, create_events):
+        with self.lock:
+            self.prune()
+            job = self.jobs.get(job_id)
+            if job is None:
+                return 404
+            if token == job.retry_token:
+                return 202
+            if job.finished_at is None or after != len(job.events) or not job.failures:
+                return 409
+            if sum(other.finished_at is None for other in self.jobs.values()) >= MAX_ACTIVE_JOBS:
+                return 503
+            cancelled = Event()
+            events = create_events(job.mode, tuple(job.failures.items()), job.upload, cancelled)
+            finished_at = job.finished_at
+            previous_cancelled = job.cancelled
+            job.finished_at = None
+            job.cancelled = cancelled
+            job.events.append({"type": "retry_start", "total": len(job.failures)})
+            try:
+                Thread(target=self.run, args=(job, events), daemon=True).start()
+            except RuntimeError:
+                job.finished_at = finished_at
+                job.cancelled = previous_cancelled
+                job.events.pop()
+                return 503
+            job.retry_token = token
+            return 202
 
     def run(self, job, events):
         events = iter(events)
@@ -60,6 +93,18 @@ class ScanJobs:
                 with self.lock:
                     if job.cancelled.is_set():
                         break
+                    if event["type"] == "start":
+                        job.mode = event.get("mode", "raw")
+                    elif event["type"] in {"result", "retry_result"}:
+                        if event["type"] == "result":
+                            results = [event["result"]]
+                        else:
+                            job.failures.pop(event["target_id"], None)
+                            results = event["results"]
+                        for index, result in enumerate(results):
+                            result["result_id"] = f"{len(job.events)}:{index}"
+                            if result.get("status") in {"error", "partial"}:
+                                job.failures[result["result_id"]] = result
                     job.events.append(event)
         except Exception as error:
             with self.lock:
@@ -73,6 +118,8 @@ class ScanJobs:
             finally:
                 with self.lock:
                     job.finished_at = monotonic()
+                    if not job.failures:
+                        job.upload = None
 
     def stop(self, job_id):
         with self.lock:

@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#091513">
   <title>فاحص المناقصات | Hot Information</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=13) }}">
-  <script defer src="{{ url_for('static', filename='app.js', v=25) }}"></script>
+  <script defer src="{{ url_for('static', filename='app.js', v=26) }}"></script>
 </head>
 <body>
   <header class="site-header">
@@ -156,6 +156,7 @@
         <p class="notice" id="scan-status" role="status" hidden></p>
         <div class="scan-actions">
           <button class="download danger" id="stop-scan" type="button" hidden>إيقاف الفحص</button>
+          <button class="download" id="retry-errors" type="button" hidden>إعادة فحص الأخطاء فقط</button>
           <button class="download" id="resume-scan" type="button" hidden>متابعة الفحص</button>
         </div>
         <details class="result archive-notices" id="archive-notices" hidden>

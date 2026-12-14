@@ -18,7 +18,9 @@ from applicant_eligibility import APPLICANT_CATEGORY_COLUMN
 from notice_upload import UPLOAD_LIMIT, read_notice_upload
 from ocr import DEFAULT_PROVIDER, GEMINI_STRUCTURED_MODEL, PROVIDERS, STRUCTURED_PROVIDERS, ScanError
 from scan_jobs import ScanJobs
-from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, scan, source_url
+from scanner import (
+    CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, retry_scan, scan, source_url,
+)
 from tender_excel import build_tender_workbook
 from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
 from tender_scope import is_amendment_row, is_in_scope_row
@@ -206,12 +208,7 @@ def parse_publication_date(value):
     return day
 
 
-def scan_events(data, *, cancelled=None, upload=None):
-    if not isinstance(data, dict):
-        raise ValueError("بيانات الطلب مش صالحة.")
-    mode = data.get("mode", "raw")
-    if mode not in ("raw", "structured"):
-        raise ValueError("اختار وضع الفحص من القائمة.")
+def scan_credentials(data, mode):
     fallbacks = data.get("fallbacks", [])
     if not isinstance(fallbacks, list) or len(fallbacks) > MAX_FALLBACKS:
         raise ValueError(f"تقدر تضيف لحد {MAX_FALLBACKS} بدائل.")
@@ -234,7 +231,16 @@ def scan_events(data, *, cancelled=None, upload=None):
             raise ValueError("كل مفتاح API يتضاف مرة واحدة.")
         credentials.append((provider, key))
         used_keys.add(key)
+    return credentials
 
+
+def scan_events(data, *, cancelled=None, upload=None):
+    if not isinstance(data, dict):
+        raise ValueError("بيانات الطلب مش صالحة.")
+    mode = data.get("mode", "raw")
+    if mode not in ("raw", "structured"):
+        raise ValueError("اختار وضع الفحص من القائمة.")
+    credentials = scan_credentials(data, mode)
     provider, key = credentials[0]
     if upload is not None or "direct_url" in data:
         if any(field in data for field in ("publication_date", "notice_url", "start_page", "page_count")):
@@ -277,7 +283,7 @@ def scan_events(data, *, cancelled=None, upload=None):
 
 def read_scan_request(*, cancelled=None):
     if request.mimetype != "multipart/form-data":
-        return scan_events(request.get_json(silent=True), cancelled=cancelled)
+        return scan_events(request.get_json(silent=True), cancelled=cancelled), None
 
     request.max_content_length = UPLOAD_LIMIT + 32 * 1024
     file = request.files.get("notice_file")
@@ -287,7 +293,8 @@ def read_scan_request(*, cancelled=None):
         data = json.loads(request.form.get("settings", ""))
     except (ValueError, RecursionError):
         raise ValueError("بيانات طلب الفحص مش صالحة.") from None
-    return scan_events(data, cancelled=cancelled, upload=read_notice_upload(file))
+    upload = read_notice_upload(file)
+    return scan_events(data, cancelled=cancelled, upload=upload), upload
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -298,7 +305,7 @@ def request_too_large(_error):
 @app.post("/api/scan")
 def start_scan():
     try:
-        events = read_scan_request()
+        events, _ = read_scan_request()
     except ValueError as error:
         return {"error": str(error)}, 400
     return Response(stream_scan(events), content_type="application/x-ndjson; charset=utf-8", headers={
@@ -337,10 +344,10 @@ def scan_job(job_id):
     if request.method == "POST":
         cancelled = Event()
         try:
-            events = read_scan_request(cancelled=cancelled)
+            events, upload = read_scan_request(cancelled=cancelled)
         except ValueError as error:
             return scan_job_response({"error": str(error)}, 400)
-        if not scan_jobs.start(job_id, events, cancelled=cancelled):
+        if not scan_jobs.start(job_id, events, cancelled=cancelled, upload=upload):
             return scan_job_response({"error": "خدمة الفحص مشغولة حاليًا. جرّب بعد شوية."}, 503)
         return scan_job_response({"accepted": True}, 202)
 
@@ -356,6 +363,34 @@ def scan_job(job_id):
     if snapshot is None:
         return scan_job_response({"error": "الفحص السابق مش متاح. ابدأ فحص جديد."}, 404)
     return scan_job_response(snapshot)
+
+
+@app.post("/api/scan-jobs/<job_id>/retry")
+def retry_job(job_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        return scan_job_response({"error": "معرّف الفحص مش صالح."}, 404)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return scan_job_response({"error": "بيانات المحاولة مش صالحة."}, 400)
+    token, after = data.get("retry_token"), data.get("after")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token) or type(after) is not int or after < 0:
+        return scan_job_response({"error": "بيانات المحاولة مش صالحة."}, 400)
+
+    def create_events(mode, targets, upload, cancelled):
+        return retry_scan(scan_credentials(data, mode), mode, targets, upload, cancelled)
+
+    try:
+        status = scan_jobs.retry(job_id, token, after, create_events)
+    except ValueError as error:
+        return scan_job_response({"error": str(error)}, 400)
+    if status == 202:
+        return scan_job_response({"accepted": True}, status)
+    message = {
+        404: "انتهت صلاحية جلسة الفحص السابقة.",
+        409: "مفيش أخطاء جاهزة لإعادة الفحص. لو الفحص لسه شغّال استني لحد ما يخلص.",
+        503: "خدمة الفحص مشغولة حاليًا. جرّبي بعد شوية.",
+    }[status]
+    return scan_job_response({"error": message}, status)
 
 
 if __name__ == "__main__":

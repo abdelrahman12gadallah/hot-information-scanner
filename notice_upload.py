@@ -46,13 +46,15 @@ def read_notice_upload(file):
     return NoticeUpload(filename, data, mime_type)
 
 
-def upload_images(upload):
+def upload_images(upload, *, only_pages=None):
     if upload.mime_type != "application/pdf":
         yield None, upload.data, upload.mime_type
         return
 
     with pymupdf.open(stream=upload.data, filetype="pdf") as document:
         for number, page in enumerate(document, 1):
+            if only_pages is not None and number not in only_pages:
+                continue
             try:
                 bounds = page.rect
                 scale = min(3, PDF_RENDER_SIDE / max(bounds.width, bounds.height))

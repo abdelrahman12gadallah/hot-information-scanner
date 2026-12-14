@@ -48,6 +48,7 @@ const progress = document.querySelector("#progress-bar");
 const status = document.querySelector("#scan-status");
 const resumeScan = document.querySelector("#resume-scan");
 const stopScan = document.querySelector("#stop-scan");
+const retryErrors = document.querySelector("#retry-errors");
 const archive = document.querySelector("#archive-notices");
 const archiveTitle = document.querySelector("#archive-title");
 const archiveList = document.querySelector("#archive-list");
@@ -301,9 +302,7 @@ function renderOpportunity(opportunity) {
   return item;
 }
 
-function addResult(result) {
-  report.results.push(result);
-  emptyState.hidden = true;
+function countResult(result) {
   if (result.status === "ok" || result.status === "partial") report.summary.extracted += 1;
   if (result.status === "error" || result.status === "partial") report.summary.errors += 1;
   if (result.status === "no_text") report.summary.no_text += 1;
@@ -313,13 +312,18 @@ function addResult(result) {
     report.summary.import_ready += opportunities.filter(opportunity => opportunity.import_ready !== false).length;
     report.summary.amendments += opportunities.filter(opportunity => opportunity.amendment).length;
     if (result.status === "no_opportunities") report.summary.no_opportunities += 1;
-    downloadExcel.disabled = report.summary.import_ready === 0;
-    if (report.summary.import_ready) download.disabled = viewJson.disabled = false;
-    if (result.opportunities?.length) updateApplicantSummary(result.opportunities);
+  }
+}
+
+function renderResultCounters() {
+  if (report.mode === "structured") {
+    download.disabled = downloadExcel.disabled = viewJson.disabled = report.summary.import_ready === 0;
   }
   successCount.textContent = number.format(report.summary.opportunities ?? report.summary.extracted);
   errorCount.textContent = number.format(report.summary.errors);
+}
 
+function renderResult(result) {
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   const label = document.createElement("span");
@@ -366,7 +370,32 @@ function addResult(result) {
     link.rel = "noopener noreferrer";
     details.append(link);
   }
-  list.append(details);
+  return details;
+}
+
+function addResult(result) {
+  report.results.push(result);
+  emptyState.hidden = true;
+  countResult(result);
+  renderResultCounters();
+  if (result.opportunities?.length) updateApplicantSummary(result.opportunities);
+  list.append(renderResult(result));
+}
+
+function replaceResult(targetId, results) {
+  const index = report.results.findIndex(result => result.result_id === targetId);
+  if (index === -1) return;
+  report.results.splice(index, 1, ...results);
+  list.children[index].replaceWith(...results.map(renderResult));
+  Object.assign(report.summary, {extracted: 0, errors: 0, no_text: 0});
+  if (report.mode === "structured") {
+    Object.assign(report.summary, {opportunities: 0, import_ready: 0, amendments: 0, no_opportunities: 0, applicant_categories: {}});
+    const opportunities = report.results.flatMap(result => result.opportunities ?? []);
+    updateApplicantSummary(opportunities);
+    applicantSummary.hidden = opportunities.length === 0;
+  }
+  report.results.forEach(countResult);
+  renderResultCounters();
 }
 
 function updateApplicantSummary(opportunities) {
@@ -436,16 +465,34 @@ function applyEvent(event) {
     case "result":
       addResult(event.result);
       break;
+    case "retry_start":
+      report.retrying = true;
+      report.status = "running";
+      stopScan.hidden = false;
+      progress.max = event.total;
+      progress.value = 0;
+      break;
+    case "retry_progress":
+      progress.value = event.current;
+      updateStatus(`جاري إعادة فحص حالة ${number.format(event.current)} من ${number.format(event.total)} · ${event.title}`);
+      break;
+    case "retry_result":
+      replaceResult(event.target_id, event.results);
+      break;
     case "warning":
       report.warnings.push({url: event.url, message: event.message});
       updateStatus(event.message, true);
       break;
     case "fatal":
+      if (!report.retrying) report.initialScanIncomplete = true;
+      report.retrying = false;
       report.status = "stopped";
       report.error = event.message;
       updateStatus(event.message, true);
       break;
     case "stopped":
+      if (!report.retrying) report.initialScanIncomplete = true;
+      report.retrying = false;
       report.status = "stopped";
       stopScan.hidden = true;
       updateStatus(report.summary.extracted
@@ -453,11 +500,14 @@ function applyEvent(event) {
         : "تم إيقاف الفحص.");
       break;
     case "done":
-      report.status = report.warnings.length || report.summary.errors ? "completed_with_errors" : "completed";
+      report.retrying = false;
+      report.status = report.warnings.length || report.summary.errors || report.initialScanIncomplete ? "completed_with_errors" : "completed";
       if (report.warnings.length) {
         updateStatus(report.warnings.map(item => item.message).join(" "), true);
       } else if (report.summary.errors) {
         updateStatus("الفحص خلص. راجع تفاصيل الصور اللي حصل فيها خطأ.", true);
+      } else if (report.initialScanIncomplete) {
+        updateStatus("اتراجعت الأخطاء المتاحة. الفحص الأول وقف قبل ما يخلص كل الإعلانات.", true);
       } else if ((report.mode === "structured" || report.publication_date)
           && report.summary.articles && !(report.summary.opportunities ?? report.summary.extracted)) {
         updateStatus("تم فحص الصور، ومفيش مناقصات أو ممارسات للتنزيل في الاختيار ده.");
@@ -529,7 +579,7 @@ function resetResults(mode) {
   jsonPreview.hidden = true;
   archive.hidden = true;
   archiveList.replaceChildren();
-  stopScan.hidden = resumeScan.hidden = true;
+  stopScan.hidden = resumeScan.hidden = retryErrors.hidden = true;
   applicantSummary.hidden = true;
   applicantSummary.open = false;
   applicantSummaryRows.replaceChildren();
@@ -578,9 +628,9 @@ function delay(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
-async function requestScan(body) {
+async function requestScan(body, retry = false) {
   const path = `${appRoot}api/scan-jobs/${scanJob.id}`;
-  const url = body ? path : `${path}?after=${scanJob.after}`;
+  const url = body ? (retry ? `${path}/retry` : path) : `${path}?after=${scanJob.after}`;
   let lastError;
   for (const pause of [0, 1000, 3000, 6000]) {
     if (pause) {
@@ -621,20 +671,20 @@ async function requestScan(body) {
   throw new ScanRequestError("تعذّر متابعة الفحص. اضغط «متابعة الفحص» لإعادة الاتصال.");
 }
 
-async function followScan(body) {
+async function followScan(body, retry = false) {
   cancelArchiveRequest();
   submit.disabled = providerInput.disabled = modeInput.disabled = fallbackControls.disabled = scanBy.disabled = true;
   showDateNotices.disabled = true;
   stopScan.hidden = !report.can_stop;
   updateScanSelection();
-  resumeScan.hidden = true;
+  resumeScan.hidden = retryErrors.hidden = true;
   progressBox.hidden = false;
   report.status = "running";
   delete report.error;
-  updateStatus(body ? "جاري قراءة إعلانات المناقصات…" : "جاري متابعة الفحص…");
+  updateStatus(retry ? "جاري إعادة فحص الأخطاء فقط…" : body ? "جاري قراءة إعلانات المناقصات…" : "جاري متابعة الفحص…");
 
   try {
-    if (body) await requestScan(body);
+    if (body) await requestScan(body, retry);
     while (true) {
       const snapshot = await requestScan();
       snapshot.events.forEach(applyEvent);
@@ -650,7 +700,7 @@ async function followScan(body) {
   } catch (error) {
     report.status = "interrupted";
     report.error = error instanceof ScanRequestError ? error.message : "حصل خطأ أثناء عرض النتائج.";
-    if ([400, 404, 413, 422].includes(error.statusCode)) {
+    if (error.statusCode === 404 || (!retry && [400, 413, 422].includes(error.statusCode))) {
       scanJob = null;
       saveScanJob();
     }
@@ -662,9 +712,25 @@ async function followScan(body) {
     stopScan.hidden = !(scanJob && report.can_stop && report.status === "interrupted");
     updateScanSelection();
     progressBox.hidden = true;
+    retryErrors.hidden = !scanJob || !report.summary.errors;
     updateAmendmentExport();
     if (!jsonPreview.hidden) jsonText.value = formatReport();
   }
+}
+
+function scanCredentials() {
+  return {
+    provider: providerInput.value,
+    api_key: keyInput.value.trim(),
+    fallbacks: [...fallbackList.children].map(row => ({
+      provider: row.querySelector(".fallback-provider").value,
+      api_key: row.querySelector(".fallback-key").value.trim(),
+    })),
+  };
+}
+
+function newJobId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 form.addEventListener("submit", (event) => {
@@ -685,13 +751,8 @@ form.addEventListener("submit", (event) => {
     selection.notice_url = selectedNotice.value;
   }
   const settings = JSON.stringify({
-    provider: providerInput.value,
+    ...scanCredentials(),
     mode,
-    api_key: keyInput.value.trim(),
-    fallbacks: [...fallbackList.children].map(row => ({
-      provider: row.querySelector(".fallback-provider").value,
-      api_key: row.querySelector(".fallback-key").value.trim(),
-    })),
     ...selection,
   });
   let body = settings;
@@ -702,10 +763,16 @@ form.addEventListener("submit", (event) => {
     body.append("notice_file", noticeFile.files[0]);
   }
   resetResults(mode);
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const id = newJobId();
   scanJob = {id, after: 0};
   saveScanJob();
   followScan(body);
+});
+
+retryErrors.addEventListener("click", () => {
+  if (!scanJob || submit.disabled || !report.summary.errors || !keyInput.reportValidity()) return;
+  const body = JSON.stringify({...scanCredentials(), retry_token: newJobId(), after: scanJob.after});
+  followScan(body, true);
 });
 
 resumeScan.addEventListener("click", () => {

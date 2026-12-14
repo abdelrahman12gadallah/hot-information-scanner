@@ -14,7 +14,7 @@ from ocr import (
     TemporaryProviderError, extract_opportunities, recognize,
 )
 from tender_import import with_image_source, with_upload_source
-from tender_scope import MIXED, Listing, classify_listing, has_auction
+from tender_scope import MIXED, Listing, classify_listing, has_auction, scope_text
 
 SOURCE = "https://hotinformation.news"
 CATEGORY_PATH = "/category/مناقصات/"
@@ -361,7 +361,7 @@ def scan_uploaded_notice(session, chain, upload, cancelled):
             if index:
                 scan_wait(IMAGE_PAUSE_SECONDS, cancelled)
             entry = {"title": f"{upload.filename} · صفحة {page}" if page else upload.filename,
-                     "article_url": None, "published_at": None, "image_url": None}
+                     "article_url": None, "published_at": None, "image_url": None, "source_page": page}
             try:
                 if isinstance(image, ScanError):
                     raise image
@@ -369,10 +369,7 @@ def scan_uploaded_notice(session, chain, upload, cancelled):
                     session, image, mime_type, mixed=not chain.structured and chain.supports_mixed,
                 )
                 if chain.structured:
-                    extraction["opportunities"] = [
-                        dict(opportunity, import_row=with_upload_source(opportunity["import_row"], upload.filename, page))
-                        for opportunity in extraction["opportunities"]
-                    ]
+                    extraction = attach_result_sources(extraction, entry, upload)
                 yield {"type": "result", "result": dict(entry, **extraction)}
             except StopScan as error:
                 yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
@@ -382,6 +379,114 @@ def scan_uploaded_notice(session, chain, upload, cancelled):
                 yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
     finally:
         images.close()
+    yield {"type": "done"}
+
+
+def attach_result_sources(extraction, entry, upload=None):
+    rows = []
+    for opportunity in extraction["opportunities"]:
+        row = opportunity["import_row"]
+        if upload is not None:
+            row = with_upload_source(row, upload.filename, entry["source_page"])
+        else:
+            row = with_image_source(row, entry["image_url"], entry["article_url"])
+        rows.append(dict(opportunity, import_row=row))
+    return dict(extraction, opportunities=rows)
+
+
+def opportunity_identity(opportunity):
+    row = opportunity["import_row"]
+    title = row.get("Title (Arabic)") or row.get("Tender Title(required)") or opportunity["title"]
+    reference = re.search(r"(?:^|\|)\s*Tender or Operation Reference:\s*([^|]+)", row.get("Description", ""), re.I)
+    return " ".join(re.findall(r"\w+", scope_text(title))), scope_text(reference[1].strip()) if reference else ""
+
+
+def reconcile_retry(previous, result):
+    if previous["status"] != "partial":
+        return result
+    if result["status"] == "error":
+        return dict(previous, issues=[*previous.get("issues", []), result["error"]])
+    old = previous.get("opportunities", [])
+    if not old:
+        if previous.get("text") and not result.get("text"):
+            return dict(previous, issues=[*previous.get("issues", []), "المحاولة الجديدة ما أكدتش النص اللي اتقرأ أول مرة."])
+        return result
+    known = {opportunity_identity(item) for item in old}
+    reread = {opportunity_identity(item): item for item in result.get("opportunities", [])}
+    omitted = known - reread.keys()
+    # Keep verified rows in their original order and only append distinct rows from the retry.
+    result["opportunities"] = [*old, *(item for key, item in reread.items() if key not in known)]
+    if omitted:
+        result["status"] = "partial"
+        result["issues"] = [*result.get("issues", []),
+                            "المحاولة الجديدة ما أكدتْش كل العمليات المقروءة قبل كده، فاحتفظنا بيها. راجعي الصورة."]
+    return result
+
+
+def retry_inputs(session, target, upload):
+    entry = {key: target.get(key) for key in ("title", "article_url", "published_at", "image_url")}
+    if upload is not None:
+        for page, image, mime_type in upload_images(upload, only_pages={target.get("source_page")}):
+            yield dict(entry, source_page=page), image, mime_type
+        return
+    if entry["image_url"]:
+        yield entry, None, None
+        return
+    images, article_date, _, title = read_article(session, entry["article_url"], "unverified", single_only=True)
+    for image_url in images:
+        yield dict(entry, image_url=image_url, published_at=entry["published_at"] or article_date,
+                   title=title or entry["title"]), None, None
+
+
+def retry_scan(credentials, mode, targets, upload, cancelled):
+    chain = OCRChain(credentials, mode == "structured", cancelled=cancelled)
+    reread = {}
+    previous_request = False
+    with ScanSession(cancelled) as source, ScanSession(cancelled) as provider:
+        source.headers["User-Agent"] = "HotInformationOCR/1.0"
+        for index, (target_id, target) in enumerate(targets, 1):
+            if cancelled.is_set():
+                return
+            yield {"type": "retry_progress", "current": index, "total": len(targets), "title": target["title"]}
+            results = []
+            stopped = None
+            try:
+                for entry, image, mime_type in retry_inputs(source, target, upload):
+                    if stopped:
+                        results.append(dict(entry, status="error", error=stopped))
+                        continue
+                    if cancelled.is_set():
+                        return
+                    try:
+                        if isinstance(image, ScanError):
+                            raise image
+                        image_key = entry["image_url"] if upload is None else entry["source_page"]
+                        if image_key not in reread:
+                            if previous_request:
+                                scan_wait(IMAGE_PAUSE_SECONDS, cancelled)
+                            previous_request = True
+                            if image is None:
+                                image, _, mime_type = get_source(source, entry["image_url"], IMAGE_LIMIT, image=True)
+                            reread[image_key] = yield from chain.read_image(
+                                provider, image, mime_type, mixed=not chain.structured and chain.supports_mixed,
+                            )
+                        data = reread[image_key]
+                        if chain.structured:
+                            data = attach_result_sources(data, entry, upload)
+                        results.append(reconcile_retry(target, dict(entry, **data)))
+                    except ScanError as error:
+                        if isinstance(error, StopScan):
+                            stopped = str(error)
+                        results.append(reconcile_retry(target, dict(entry, status="error", error=str(error))))
+            except ScanError as error:
+                if isinstance(error, StopScan):
+                    stopped = str(error)
+                results.append(dict(target, error=str(error)))
+            if results:
+                yield {"type": "retry_result", "target_id": target_id, "results": results}
+            if stopped:
+                yield {"type": "fatal", "message": stopped}
+                return
     yield {"type": "done"}
 
 
@@ -482,6 +587,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
                     images, article_date, _ = article_images(source, article_url, listing.scope)
                 entry["published_at"] = listing.published_at or article_date
             except StopScan as error:
+                yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
                 yield {"type": "fatal", "message": str(error)}
                 return
             except ScanError as error:
@@ -502,10 +608,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
                         )
                     result = dict(entry, **scanned_images[image_url])
                     if structured:
-                        result["opportunities"] = [
-                            dict(opportunity, import_row=with_image_source(opportunity["import_row"], image_url, article_url))
-                            for opportunity in result["opportunities"]
-                        ]
+                        result = attach_result_sources(result, entry)
                     yield {"type": "result", "result": result}
                 except StopScan as error:
                     yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
