@@ -24,6 +24,7 @@ const selectedNotice = document.querySelector("#selected-notice");
 const urlFields = document.querySelector("#url-fields");
 const directUrl = document.querySelector("#direct-url");
 const uploadFields = document.querySelector("#upload-fields");
+const uploadScreenshot = document.querySelector("#upload-screenshot");
 const noticeFile = document.querySelector("#notice-file");
 const pageFields = document.querySelector("#page-fields");
 const pageHint = document.querySelector("#page-hint");
@@ -143,6 +144,7 @@ function updateScanSelection() {
   uploadFields.hidden = !byFile;
   directUrl.disabled = !byUrl || submit.disabled;
   noticeFile.disabled = !byFile || submit.disabled;
+  uploadScreenshot.disabled = submit.disabled;
   directUrl.required = byUrl;
   noticeFile.required = byFile;
   publicationDate.disabled = dateScope.disabled = !byDate || submit.disabled;
@@ -181,6 +183,28 @@ function changeDateSelection() {
 }
 
 scanBy.addEventListener("change", changeDateSelection);
+uploadScreenshot.addEventListener("click", () => {
+  scanBy.value = "file";
+  changeDateSelection();
+  noticeFile.click();
+});
+
+document.addEventListener("paste", (event) => {
+  if (submit.disabled || !event.clipboardData) return;
+  const image = Array.from(event.clipboardData.files)
+    .find(file => ["image/png", "image/jpeg", "image/webp"].includes(file.type));
+  if (!image) return;
+  event.preventDefault();
+  scanBy.value = "file";
+  changeDateSelection();
+  const transfer = new DataTransfer();
+  transfer.items.add(image);
+  noticeFile.files = transfer.files;
+  noticeFile.dispatchEvent(new Event("change", {bubbles: true}));
+  noticeFile.focus();
+  noticeFile.reportValidity();
+});
+
 noticeFile.addEventListener("change", () => {
   const tooLarge = noticeFile.files[0]?.size > Number(noticeFile.dataset.maxBytes);
   noticeFile.setCustomValidity(tooLarge ? "الحد الأقصى لملف الإعلان 12 ميجابايت." : "");
