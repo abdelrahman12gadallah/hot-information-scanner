@@ -18,7 +18,7 @@ from tender_description import (
     format_export_descriptions,
 )
 from tender_import import REQUIRED_TITLE, import_schema, normalize_import_row
-from tender_scope import AUCTION, INCLUDED_TYPES, is_in_scope_row, scope_text
+from tender_scope import AUCTION, INCLUDED_TYPES, is_amendment_row, is_in_scope_row, scope_text
 from tender_sectors import SECTOR_COLUMN, SECTOR_EVIDENCE_KEY, SECTOR_EVIDENCE_SCHEMA, SECTOR_PROMPT, has_sector_evidence
 
 DEFAULT_PROVIDER = "gemini"
@@ -55,6 +55,8 @@ EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخرا
 مهمتك: اقرأ الصورة بدقة واستخرج فقط المناقصات العامة والمحدودة والمحلية والممارسات العامة أو المحدودة، بما فيها التأجيلات والاستدراكات الخاصة بالعمليات المؤهلة. تجاهل تماماً المزادات والمزايدات بكل أنواعها وأي عملية لا يثبت أنها مناقصة أو ممارسة. لو الإعلان مختلط استخرج كل عملية مؤهلة لوحدها واستبعد عنوان المزايدة ووصفها وشروطها ومبالغها. أعد فرصاً فارغة لو مفيش عمليات مؤهلة. ضمّن البيانات المشتركة التي تسري بالفعل على كل عملية مؤهلة.
 
 افحص كل أجزاء الصورة من أولها لآخرها، بما فيها الأعمدة والصفوف والإعلانات المتجاورة. عنوان مزايدة في أول الصورة لا يحدد نوع باقي العمليات. استخدم needs_review في image_status لو الصورة أو جزء منها غير مقروء لدرجة تمنع التأكد من وجود عمليات مؤهلة أو تحديد نوعها. رجّع العمليات الواضحة حتى لو جزء آخر محتاج مراجعة. استخدم readable مع قائمة فارغة فقط إذا أمكن التأكد من عدم وجود عمليات مؤهلة.
+
+إذا كانت العملية إعلان تأجيل أو استدراك أو تصويب لمناقصة أو ممارسة، ابدأ عنواني العملية بالإجراء المنشور، وأدرجه في حقل «النوع» مع نوع الفرصة الأصلية. اذكر المرجع والتغيير المنشورين. ضع في Tender URL الرابط المباشر للفرصة الأصلية إذا طُبع، واتركه فارغًا إذا لم يُذكر رابط مباشر. في تنبيه التأجيل أو الاستدراك يجوز أن تكون الأهلية أو القطاعات فارغة إذا الإعلان لا يوضحها.
 
 قواعد الاستخراج والصياغة الصارمة:
 1. الفصل التام: إذا احتوت الصورة على أكثر من عملية مؤهلة (سواء في قائمة مرقمة أو جدول)، استخرج كل عملية كعنصر منفصل. انسخ نوع العملية المثبت في الإعلان في العنوان وحدد opportunity_type بقيمة tender أو practice.
@@ -383,20 +385,11 @@ def prepare_opportunity(operation, entity, shared_description_fields, index):
     if not row[REQUIRED_TITLE]:
         raise IncompleteResponse("العنوان المطلوب للتصدير ناقص.")
     title = " ".join((row["Title (Arabic)"] or row[REQUIRED_TITLE]).split())
-    if not row[APPLICANT_CATEGORY_COLUMN]:
-        raise IncompleteResponse(f"فئة المتقدمين محتاجة مراجعة لأن شروط الأهلية أو صفة المتقدم مش واضحة: {title}")
-    if not row[SECTOR_COLUMN]:
-        raise IncompleteResponse(f"القطاع محتاج مراجعة لتحديد نطاق التوريد أو الخدمة: {title}")
     description_fields = operation.get(DESCRIPTION_FIELDS_KEY)
     if not isinstance(description_fields, list) or not description_fields:
         raise IncompleteResponse("حقول الوصف المطلوبة للتصدير ناقصة.")
     titles = (row[REQUIRED_TITLE], row["Title (Arabic)"])
     all_description_fields = [*shared_description_fields, *description_fields]
-    if not has_applicant_evidence(row[APPLICANT_CATEGORY_COLUMN], operation.get(APPLICANT_EVIDENCE_KEY),
-                                  titles, all_description_fields):
-        raise IncompleteResponse(f"فئة المتقدمين محتاجة مراجعة لأن تصنيفها مش مسنود بنطاق العملية أو شروطها: {title}")
-    if not has_sector_evidence(row[SECTOR_COLUMN], operation.get(SECTOR_EVIDENCE_KEY), titles, description_fields):
-        raise IncompleteResponse(f"القطاع محتاج مراجعة لأن دليله مش موجود في عنوان العملية أو موضوعها: {title}")
     export_ar, export_en = format_export_descriptions(all_description_fields)
     if not export_ar or not export_en:
         raise IncompleteResponse("الوصف المنظّم بالعربي والإنجليزي ناقص.")
@@ -405,11 +398,26 @@ def prepare_opportunity(operation, entity, shared_description_fields, index):
     row["Description"] = export_en
     if not is_in_scope_row(row):
         raise IncompleteResponse("نوع العملية المؤهلة مش واضح بعد تنسيق البيانات.")
+    amendment = is_amendment_row(row)
+    applicant_supported = has_applicant_evidence(row[APPLICANT_CATEGORY_COLUMN], operation.get(APPLICANT_EVIDENCE_KEY),
+                                                 titles, all_description_fields)
+    sector_supported = has_sector_evidence(row[SECTOR_COLUMN], operation.get(SECTOR_EVIDENCE_KEY),
+                                           titles, description_fields)
+    if not applicant_supported:
+        if not amendment:
+            raise IncompleteResponse(f"فئة المتقدمين محتاجة مراجعة لأن تصنيفها مش مسنود بنطاق العملية أو شروطها: {title}")
+        row[APPLICANT_CATEGORY_COLUMN] = ""
+    if not sector_supported:
+        if not amendment:
+            raise IncompleteResponse(f"القطاع محتاج مراجعة لأن دليله مش موجود في عنوان العملية أو موضوعها: {title}")
+        row[SECTOR_COLUMN] = ""
     return {
         "title": title,
         "description": description,
         "cell_text": f"{index}. {title}:\n{description}" if description else f"{index}. {title}",
         "import_row": row,
+        "amendment": amendment,
+        "import_ready": applicant_supported and sector_supported,
     }
 
 

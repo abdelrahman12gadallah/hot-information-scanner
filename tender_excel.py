@@ -1,4 +1,5 @@
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -9,13 +10,14 @@ from openpyxl.workbook.defined_name import DefinedName
 
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN, APPLICANT_COMBINATIONS
 from tender_import import (
-    APPLICATION_METHOD_COLUMN, APPLICATION_METHODS, BID_BOND_CURRENCIES, DEADLINE_TYPES, IMPORT_COLUMNS,
+    AGGREGATOR_COLUMN, APPLICATION_METHOD_COLUMN, APPLICATION_METHODS, BID_BOND_CURRENCIES, DEADLINE_TYPES,
+    DOCUMENTS_COLUMN, IMPORT_COLUMNS,
     ORGANIZATION_TYPE_COLUMN, ORGANIZATION_TYPES,
 )
 from tender_sectors import SECTOR_COLUMN, SECTORS
 
 
-def build_tender_workbook(records):
+def build_tender_workbook(records, *, amendments_only=False):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Opportunities"
@@ -40,6 +42,15 @@ def build_tender_workbook(records):
             if isinstance(value, str):
                 cell.value = ILLEGAL_CHARACTERS_RE.sub("", value)
                 cell.data_type = "s"
+                if amendments_only and column in (AGGREGATOR_COLUMN, DOCUMENTS_COLUMN, "Tender URL"):
+                    try:
+                        link = urlsplit(value)
+                    except ValueError:
+                        pass
+                    else:
+                        if link.scheme in {"http", "https"} and link.hostname:
+                            cell.hyperlink = value
+                            cell.style = "Hyperlink"
             else:
                 cell.value = value
             if column in ("Description", "Description (Arabic)", "Custom Fields"):
@@ -69,7 +80,7 @@ def build_tender_workbook(records):
     applicant_range = f"{quote_sheetname(choices_sheet.title)}!$B$1:$B${len(APPLICANT_COMBINATIONS)}"
     workbook.defined_names.add(DefinedName("TenderApplicantCategories", attr_text=applicant_range))
     applicant_validation = DataValidation(
-        type="list", formula1="TenderApplicantCategories", allow_blank=False,
+        type="list", formula1="TenderApplicantCategories", allow_blank=amendments_only,
         showDropDown=False, showErrorMessage=True, errorStyle="stop",
         errorTitle="Invalid Eligible Applicant Category",
         error="Select an approved category or combination from the list.",

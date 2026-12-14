@@ -21,7 +21,7 @@ from scan_jobs import ScanJobs
 from scanner import CATEGORY_URL, MAX_PAGES, MAX_START_PAGE, SOURCE_TIMEZONE, archive_notices, posts_published_on, scan, source_url
 from tender_excel import build_tender_workbook
 from tender_import import IMPORT_COLUMNS, REQUIRED_TITLE, normalize_import_row
-from tender_scope import is_in_scope_row
+from tender_scope import is_amendment_row, is_in_scope_row
 from tender_sectors import SECTOR_COLUMN
 
 app = Flask(__name__)
@@ -81,7 +81,7 @@ def read_export_payload():
         raise ValueError("النتائج مش بصيغة JSON صالحة.") from None
 
 
-def import_rows(records):
+def import_rows(records, *, amendments_only=False):
     if not isinstance(records, list):
         raise ValueError("تنزيل Excel متاح لنتائج الاستخراج المنظّم.")
     rows = []
@@ -93,6 +93,10 @@ def import_rows(records):
         if not row[REQUIRED_TITLE]:
             raise ValueError("عنوان المناقصة مطلوب لكل عملية.")
         if is_in_scope_row(row):
+            if amendments_only:
+                if is_amendment_row(row):
+                    rows.append(row)
+                continue
             if not row[APPLICANT_CATEGORY_COLUMN]:
                 raise ValueError(f"راجع تصنيف المتقدمين في الصف {len(rows) + 2}. القيم المعتمدة Company أو Individual أو Ngo أو Institute.")
             if not row[SECTOR_COLUMN]:
@@ -119,16 +123,28 @@ def download_results():
 
 @app.post("/results.xlsx")
 def download_excel():
+    return excel_download()
+
+
+@app.post("/results-amendments.xlsx")
+def download_amendments():
+    return excel_download(amendments_only=True)
+
+
+def excel_download(*, amendments_only=False):
     try:
-        rows = import_rows(read_export_payload())
+        rows = import_rows(read_export_payload(), amendments_only=amendments_only)
     except ValueError as error:
         return {"error": str(error)}, 400
+    if amendments_only and not rows:
+        return {"error": "مفيش تأجيلات أو استدراكات في نتائج الفحص."}, 422
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    prefix = "tender-amendments" if amendments_only else "opportunity-import-tender"
     response = send_file(
-        build_tender_workbook(rows),
+        build_tender_workbook(rows, amendments_only=amendments_only),
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         as_attachment=True,
-        download_name=f"opportunity-import-tender-{timestamp}.xlsx",
+        download_name=f"{prefix}-{timestamp}.xlsx",
     )
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"

@@ -7,6 +7,13 @@ PRACTICE = "practice"
 AUCTION = "auction"
 MIXED = "mixed"
 INCLUDED_TYPES = (TENDER, PRACTICE)
+AMENDMENT_MARKER = re.compile(
+    r"^(?:(?:اعلان|اخطار)(?:\s+عن)?\s+|(?:notice|announcement)\s+of\s+)?"
+    r"(?:(?:(?:ال)?(?:منا[قف]ص[هة]|ممارس[هة])(?:\s+(?:ال)?(?:عام[هة]|محدود[هة]|محلي[هة]))?"
+    r"|(?:(?:public|general|limited|local)\s+)?(?:tender|practice))[\s:–—-]+)?"
+    r"(?:تاجيل|استدراك|تصويب|postpone(?:d|ment)?|corrigendum|correction|rescheduling|amendment|addendum)\b"
+)
+TYPE_FIELD = re.compile(r"(?:^|\|)\s*(?:النوع|type)\s*:\s*([^|\r\n]+)", re.I)
 ARABIC_PREFIX = r"[وف]?(?:بال|كال|لل|ال|ب|ل)?"
 PROCESS_WORD = re.compile(
     rf"\b(?:(?P<tender>{ARABIC_PREFIX}منا[قف]ص(?:ة|ه|ات)|tenders?)"
@@ -81,3 +88,11 @@ def is_in_scope_row(row):
             for match in PROCESS_WORD.finditer(scope_text(text))
         )
     )
+
+
+def is_amendment_row(row):
+    titles = [row.get(field, "") for field in ("Tender Title(required)", "Title (Arabic)")]
+    descriptions = (row.get("Description", ""), row.get("Description (Arabic)", ""))
+    type_fields = [value for text in descriptions if isinstance(text, str) for value in TYPE_FIELD.findall(text)]
+    return any(AMENDMENT_MARKER.match(scope_text(text).strip())
+               for text in (*titles, *type_fields) if isinstance(text, str))

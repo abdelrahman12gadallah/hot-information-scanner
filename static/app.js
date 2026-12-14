@@ -32,6 +32,8 @@ const pageCount = document.querySelector("#page-count");
 const submit = document.querySelector("#submit-scan");
 const download = document.querySelector("#download-results");
 const downloadExcel = document.querySelector("#download-excel");
+const downloadAmendments = document.querySelector("#download-amendments");
+const amendmentsStatus = document.querySelector("#amendments-status");
 const applicantSummary = document.querySelector("#applicant-summary");
 const applicantSummaryRows = document.querySelector("#applicant-summary-rows");
 const exportForm = document.querySelector("#export-form");
@@ -170,6 +172,7 @@ function changeDateSelection() {
     archive.hidden = true;
   }
   updateScanSelection();
+  if (report) updateAmendmentExport();
   if (scanBy.value === "date" && dateScope.value === "notice"
       && archiveDate !== publicationDate.value && publicationDate.validity.valid) {
     loadDateNotices();
@@ -305,10 +308,13 @@ function addResult(result) {
   if (result.status === "error" || result.status === "partial") report.summary.errors += 1;
   if (result.status === "no_text") report.summary.no_text += 1;
   if (report.mode === "structured") {
-    report.summary.opportunities += result.opportunities?.length ?? 0;
+    const opportunities = result.opportunities ?? [];
+    report.summary.opportunities += opportunities.length;
+    report.summary.import_ready += opportunities.filter(opportunity => opportunity.import_ready !== false).length;
+    report.summary.amendments += opportunities.filter(opportunity => opportunity.amendment).length;
     if (result.status === "no_opportunities") report.summary.no_opportunities += 1;
-    downloadExcel.disabled = report.summary.opportunities === 0;
-    if (report.summary.opportunities) download.disabled = viewJson.disabled = false;
+    downloadExcel.disabled = report.summary.import_ready === 0;
+    if (report.summary.import_ready) download.disabled = viewJson.disabled = false;
     if (result.opportunities?.length) updateApplicantSummary(result.opportunities);
   }
   successCount.textContent = number.format(report.summary.opportunities ?? report.summary.extracted);
@@ -460,12 +466,34 @@ function applyEvent(event) {
         updateStatus(report.publication_date
           ? emptyDateMessage(report.publication_date)
           : "مفيش مناقصات أو ممارسات مؤهلة في الصفحات المختارة.");
+      } else if (report.summary.amendments && !report.summary.import_ready) {
+        updateStatus("الفحص خلص. تقدري تنزّلي ملف التأجيلات والاستدراكات.");
       } else {
         updateStatus("الفحص خلص. تقدر تنزّل ملف JSON.");
       }
       break;
   }
+  updateAmendmentExport();
   if (!jsonPreview.hidden) jsonText.value = formatReport();
+}
+
+function updateAmendmentExport() {
+  const count = report.summary.amendments ?? 0;
+  const differentDate = scanBy.value === "date" && report.publication_date !== publicationDate.value;
+  downloadAmendments.disabled = count === 0 || differentDate;
+  const incomplete = ["completed_with_errors", "stopped", "interrupted"].includes(report.status);
+  amendmentsStatus.hidden = report.mode !== "structured"
+    || (!count && !incomplete && report.status !== "completed");
+  if (differentDate) {
+    amendmentsStatus.textContent = "ابدئي فحص التاريخ المختار عشان تنزّلي التأجيلات والاستدراكات الخاصة بيه.";
+  } else if (count) {
+    amendmentsStatus.textContent = `عدد التأجيلات والاستدراكات المتاحة ${number.format(count)}.`
+      + (incomplete ? " الفحص فيه إعلانات لسه محتاجة مراجعة." : "");
+  } else if (incomplete) {
+    amendmentsStatus.textContent = "الفحص مش كامل. راجعي الإعلانات اللي ما اتفحصتش قبل التأكد إن اليوم خالي من التأجيلات والاستدراكات.";
+  } else {
+    amendmentsStatus.textContent = "مفيش تأجيلات أو استدراكات في نتائج الفحص.";
+  }
 }
 
 showKey.addEventListener("click", () => {
@@ -484,10 +512,11 @@ function resetResults(mode) {
     results: [],
   };
   if (mode === "structured") Object.assign(report.summary, {
-    opportunities: 0, no_opportunities: 0, applicant_categories: {},
+    opportunities: 0, import_ready: 0, amendments: 0, no_opportunities: 0, applicant_categories: {},
   });
   successLabel.textContent = mode === "structured" ? "عمليات مستخرجة" : "نصوص مستخرجة";
-  download.disabled = downloadExcel.disabled = viewJson.disabled = true;
+  download.disabled = downloadExcel.disabled = downloadAmendments.disabled = viewJson.disabled = true;
+  amendmentsStatus.hidden = true;
   exportReport.value = "";
   jsonPreview.hidden = true;
   archive.hidden = true;
@@ -625,6 +654,7 @@ async function followScan(body) {
     stopScan.hidden = !(scanJob && report.can_stop && report.status === "interrupted");
     updateScanSelection();
     progressBox.hidden = true;
+    updateAmendmentExport();
     if (!jsonPreview.hidden) jsonText.value = formatReport();
   }
 }
@@ -692,9 +722,11 @@ stopScan.addEventListener("click", async () => {
   }
 });
 
-function formatReport() {
+function formatReport(amendmentsOnly = false) {
   if (report.mode === "structured") {
-    const rows = report.results.flatMap(result => result.opportunities?.map(opportunity => opportunity.import_row) ?? []);
+    const rows = report.results.flatMap(result => (result.opportunities ?? [])
+      .filter(opportunity => amendmentsOnly ? opportunity.amendment : opportunity.import_ready !== false)
+      .map(opportunity => opportunity.import_row));
     return JSON.stringify(rows, null, 2) + "\n";
   }
   const snapshot = {...report, exported_at: new Date().toISOString()};
@@ -702,11 +734,13 @@ function formatReport() {
 }
 
 exportForm.addEventListener("submit", (event) => {
-  if (download.disabled || (event.submitter === downloadExcel && downloadExcel.disabled)) {
+  const amendmentsOnly = event.submitter === downloadAmendments;
+  const button = amendmentsOnly ? downloadAmendments : event.submitter === downloadExcel ? downloadExcel : download;
+  if (button.disabled) {
     event.preventDefault();
     return;
   }
-  exportReport.value = formatReport();
+  exportReport.value = formatReport(amendmentsOnly);
 });
 
 viewJson.addEventListener("click", () => {
