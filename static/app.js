@@ -298,7 +298,14 @@ function renderOpportunity(opportunity) {
   cell.setAttribute("aria-label", "نص خلية Excel");
   cell.value = opportunity.cell_text;
   copy.addEventListener("click", () => copyText(cell, feedback, "تم النسخ. افتح الخلية للتحرير والصق النص."));
-  item.append(title, description, copy, feedback, cell);
+  item.append(title, description);
+  if (opportunity.amendment_source_note) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = opportunity.amendment_source_note;
+    item.append(note);
+  }
+  item.append(copy, feedback, cell);
   return item;
 }
 
@@ -801,7 +808,7 @@ function formatReport(amendmentsOnly = false) {
   if (report.mode === "structured") {
     const rows = report.results.flatMap(result => (result.opportunities ?? [])
       .filter(opportunity => amendmentsOnly ? opportunity.amendment : opportunity.import_ready !== false)
-      .map(opportunity => opportunity.import_row));
+      .map(opportunity => amendmentsOnly ? (opportunity.amendment_row ?? opportunity.import_row) : opportunity.import_row));
     return JSON.stringify(rows, null, 2) + "\n";
   }
   const snapshot = {...report, exported_at: new Date().toISOString()};

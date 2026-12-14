@@ -11,7 +11,8 @@ AMENDMENT_MARKER = re.compile(
     r"^(?:(?:اعلان|اخطار)(?:\s+عن)?\s+|(?:notice|announcement)\s+of\s+)?"
     r"(?:(?:(?:ال)?(?:منا[قف]ص[هة]|ممارس[هة])(?:\s+(?:ال)?(?:عام[هة]|محدود[هة]|محلي[هة]))?"
     r"|(?:(?:public|general|limited|local)\s+)?(?:tender|practice))[\s:–—-]+)?"
-    r"(?:تاجيل|استدراك|تصويب|postpone(?:d|ment)?|corrigendum|correction|rescheduling|amendment|addendum)\b"
+    r"(?:تاجيل|استدراك|تصويب|اعاد[هة]\s+(?:ال)?طرح|طرح\s+للمر[هة]\s+(?:الثاني[هة]|الثالث[هة])"
+    r"|postpone(?:d|ment)?|corrigendum|correction|rescheduling|amendment|addendum|re[- ]?(?:tender(?:ed|ing)?|issue(?:d)?))\b"
 )
 TYPE_FIELD = re.compile(r"(?:^|\|)\s*(?:النوع|type)\s*:\s*([^|\r\n]+)", re.I)
 ARABIC_PREFIX = r"[وف]?(?:بال|كال|لل|ال|ب|ل)?"

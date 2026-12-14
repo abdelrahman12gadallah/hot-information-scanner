@@ -11,7 +11,7 @@ from openpyxl.workbook.defined_name import DefinedName
 from applicant_eligibility import APPLICANT_CATEGORY_COLUMN, APPLICANT_COMBINATIONS
 from tender_import import (
     AGGREGATOR_COLUMN, APPLICATION_METHOD_COLUMN, APPLICATION_METHODS, BID_BOND_CURRENCIES, DEADLINE_TYPES,
-    DOCUMENTS_COLUMN, IMPORT_COLUMNS,
+    DOCUMENTS_COLUMN, DOCUMENT_NAMES_COLUMN, IMPORT_COLUMNS,
     ORGANIZATION_TYPE_COLUMN, ORGANIZATION_TYPES,
 )
 from tender_sectors import SECTOR_COLUMN, SECTORS
@@ -43,14 +43,17 @@ def build_tender_workbook(records, *, amendments_only=False):
                 cell.value = ILLEGAL_CHARACTERS_RE.sub("", value)
                 cell.data_type = "s"
                 if amendments_only and column in (AGGREGATOR_COLUMN, DOCUMENTS_COLUMN, "Tender URL"):
+                    target = value.partition("\n")[0].strip()
                     try:
-                        link = urlsplit(value)
+                        link = urlsplit(target)
                     except ValueError:
                         pass
                     else:
                         if link.scheme in {"http", "https"} and link.hostname:
-                            cell.hyperlink = value
+                            cell.hyperlink = target
                             cell.style = "Hyperlink"
+                if amendments_only and column in (DOCUMENTS_COLUMN, DOCUMENT_NAMES_COLUMN) and "\n" in value:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
             else:
                 cell.value = value
             if column in ("Description", "Description (Arabic)", "Custom Fields"):

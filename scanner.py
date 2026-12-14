@@ -8,7 +8,9 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+from amendments import merge_amendment_row, original_day, select_original
 from notice_upload import upload_images
+from organization_reference import organization_name_key
 from ocr import (
     GEMINI_STRUCTURED_MODEL, IMAGE_PAUSE_SECONDS, PROVIDERS, STRUCTURED_PROVIDERS, ScanError, StopScan,
     TemporaryProviderError, extract_opportunities, recognize,
@@ -350,10 +352,11 @@ class OCRChain:
         raise ScanError(f"المزوّدون ما قدروش يكمّلوا فحص الصورة. {details}".strip())
 
 
-def scan_uploaded_notice(session, chain, upload, cancelled):
+def scan_uploaded_notice(source, session, chain, upload, cancelled):
     yield {"type": "discovered", "pages": 0, "total": 1}
     yield {"type": "progress", "current": 1, "title": upload.filename}
     images = upload_images(upload)
+    history = {}
     try:
         for index, (page, image, mime_type) in enumerate(images):
             if cancelled is not None and cancelled.is_set():
@@ -370,6 +373,7 @@ def scan_uploaded_notice(session, chain, upload, cancelled):
                 )
                 if chain.structured:
                     extraction = attach_result_sources(extraction, entry, upload)
+                    extraction = yield from enrich_amendments(source, session, chain, dict(entry, **extraction), history)
                 yield {"type": "result", "result": dict(entry, **extraction)}
             except StopScan as error:
                 yield {"type": "result", "result": dict(entry, status="error", error=str(error))}
@@ -394,6 +398,75 @@ def attach_result_sources(extraction, entry, upload=None):
     return dict(extraction, opportunities=rows)
 
 
+def original_candidates(source, item, result, history, cancelled):
+    row = item["import_row"]
+    current_url = result.get("article_url")
+    printed = row.get("Tender URL", "")
+    direct = source_url(SOURCE, printed) if printed.startswith(("http://", "https://")) else None
+    if direct and direct != current_url:
+        return [direct], True
+    original = original_day(item)
+    if original is None:
+        return [], False
+    current = result.get("published_at")
+    if current and original.isoformat() > current[:10]:
+        return [], False
+    if original not in history:
+        history[original], _ = posts_published_on(source, original, cancelled=cancelled)
+    issuer_aliases = {
+        organization_name_key(name)
+        for value in (result.get("title"), row.get("Organization (Arabic)"), row.get("Organization"))
+        if value
+        for name in re.split(r"\s+[–—-]\s+", value)
+    }
+    matches = [
+        url for url, listing in history[original].items()
+        if url != current_url and organization_name_key(listing.title) in issuer_aliases
+    ]
+    return (matches if len(matches) <= 3 else []), False
+
+
+def read_original_rows(source, session, chain, url, history):
+    if url in history:
+        return history[url]
+    images, _, _, _ = read_article(source, url, "unverified", single_only=True)
+    original_chain = OCRChain(chain.credentials, True, cancelled=chain.cancelled)
+    rows = []
+    for image_url in images:
+        scan_wait(IMAGE_PAUSE_SECONDS, chain.cancelled)
+        image, _, mime_type = get_source(source, image_url, IMAGE_LIMIT, image=True)
+        extracted = yield from original_chain.read_image(session, image, mime_type)
+        for item in extracted.get("opportunities", []):
+            if not item.get("amendment"):
+                rows.append(with_image_source(item["import_row"], image_url, url))
+    history[url] = rows
+    return rows
+
+
+def enrich_amendments(source, session, chain, result, history):
+    opportunities = []
+    for item in result["opportunities"]:
+        if not item.get("amendment"):
+            opportunities.append(item)
+            continue
+        note = "الإعلان الأصلي مش متطابق بشكل كفاية. الملف هيعرض بيانات التحديث الحالية."
+        try:
+            urls, direct = original_candidates(source, item, result, history, chain.cancelled)
+            candidates = []
+            for url in urls:
+                candidates.extend((yield from read_original_rows(source, session, chain, url, history)))
+            original = select_original(item["import_row"], candidates, direct_link=direct)
+        except ScanError:
+            original = None
+            note = "تعذّر قراءة الإعلان الأصلي. الملف هيعرض بيانات التحديث الحالية."
+        if original is None:
+            opportunities.append(dict(item, amendment_source_note=note))
+            continue
+        row = merge_amendment_row(original, item["import_row"], language_stated=item.get("amendment_language_stated", False))
+        opportunities.append(dict(item, amendment_row=row))
+    return dict(result, opportunities=opportunities)
+
+
 def opportunity_identity(opportunity):
     row = opportunity["import_row"]
     title = row.get("Title (Arabic)") or row.get("Tender Title(required)") or opportunity["title"]
@@ -415,7 +488,14 @@ def reconcile_retry(previous, result):
     reread = {opportunity_identity(item): item for item in result.get("opportunities", [])}
     omitted = known - reread.keys()
     # Keep verified rows in their original order and only append distinct rows from the retry.
-    result["opportunities"] = [*old, *(item for key, item in reread.items() if key not in known)]
+    reconciled = []
+    for item in old:
+        retried = reread.get(opportunity_identity(item), {})
+        if not item.get("amendment_row") and retried.get("amendment_row"):
+            item = dict(item, amendment_row=retried["amendment_row"])
+            item.pop("amendment_source_note", None)
+        reconciled.append(item)
+    result["opportunities"] = [*reconciled, *(item for key, item in reread.items() if key not in known)]
     if omitted:
         result["status"] = "partial"
         result["issues"] = [*result.get("issues", []),
@@ -441,6 +521,7 @@ def retry_inputs(session, target, upload):
 def retry_scan(credentials, mode, targets, upload, cancelled):
     chain = OCRChain(credentials, mode == "structured", cancelled=cancelled)
     reread = {}
+    history = {}
     previous_request = False
     with ScanSession(cancelled) as source, ScanSession(cancelled) as provider:
         source.headers["User-Agent"] = "HotInformationOCR/1.0"
@@ -473,6 +554,7 @@ def retry_scan(credentials, mode, targets, upload, cancelled):
                         data = reread[image_key]
                         if chain.structured:
                             data = attach_result_sources(data, entry, upload)
+                            data = yield from enrich_amendments(source, provider, chain, dict(entry, **data), history)
                         results.append(reconcile_retry(target, dict(entry, **data)))
                     except ScanError as error:
                         if isinstance(error, StopScan):
@@ -495,6 +577,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
     structured = mode == "structured"
     chain = OCRChain([(provider, api_key), *fallbacks], structured, cancelled=cancelled)
     scanned_images = {}
+    history = {}
     previous_image = False
     if upload is not None:
         selection = {"upload_name": upload.filename}
@@ -523,7 +606,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
         source.headers["User-Agent"] = "HotInformationOCR/1.0"
         notices = None
         if upload is not None:
-            yield from scan_uploaded_notice(ocr_session, chain, upload, cancelled)
+            yield from scan_uploaded_notice(source, ocr_session, chain, upload, cancelled)
             return
         if direct_url:
             posts = {direct_url: Listing("الإعلان من الرابط", "unverified")}
@@ -609,6 +692,7 @@ def scan(api_key, start_page, page_count, provider="google_cloud_vision", mode="
                     result = dict(entry, **scanned_images[image_url])
                     if structured:
                         result = attach_result_sources(result, entry)
+                        result = yield from enrich_amendments(source, ocr_session, chain, result, history)
                     yield {"type": "result", "result": result}
                 except StopScan as error:
                     yield {"type": "result", "result": dict(entry, status="error", error=str(error))}

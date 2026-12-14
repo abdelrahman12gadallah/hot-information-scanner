@@ -56,7 +56,7 @@ EXTRACTION_PROMPT = """أنت خبير متخصص في تحليل واستخرا
 
 افحص كل أجزاء الصورة من أولها لآخرها، بما فيها الأعمدة والصفوف والإعلانات المتجاورة. عنوان مزايدة في أول الصورة لا يحدد نوع باقي العمليات. استخدم needs_review في image_status لو الصورة أو جزء منها غير مقروء لدرجة تمنع التأكد من وجود عمليات مؤهلة أو تحديد نوعها. رجّع العمليات الواضحة حتى لو جزء آخر محتاج مراجعة. استخدم readable مع قائمة فارغة فقط إذا أمكن التأكد من عدم وجود عمليات مؤهلة.
 
-إذا كانت العملية إعلان تأجيل أو استدراك أو تصويب لمناقصة أو ممارسة، ابدأ عنواني العملية بالإجراء المنشور، وأدرجه في حقل «النوع» مع نوع الفرصة الأصلية. اذكر المرجع والتغيير المنشورين. ضع في Tender URL الرابط المباشر للفرصة الأصلية إذا طُبع، واتركه فارغًا إذا لم يُذكر رابط مباشر. في تنبيه التأجيل أو الاستدراك يجوز أن تكون الأهلية أو القطاعات فارغة إذا الإعلان لا يوضحها.
+إذا كانت العملية إعلان تأجيل أو استدراك أو تصويب أو إعادة طرح لمناقصة أو ممارسة، ابدأ عنواني العملية بالإجراء المنشور، وأدرجه في حقل «النوع» مع نوع الفرصة الأصلية. اذكر المرجع والتغيير المنشورين. ضع في Tender URL الرابط المباشر للفرصة الأصلية إذا طُبع، واتركه فارغًا إذا لم يُذكر رابط مباشر. ضع تاريخ نشر الإعلان الأصلي في original_publication_date فقط إذا ذُكر صراحة، وميّزه عن تاريخ الجلسة. في Deadline وباقي أعمدة التصدير استخدم القيم الجديدة المعلنة. في إعلان التعديل، اترك Application Language فارغًا إذا لم تُذكر لغة تقديم جديدة، حتى لو كانت العربية هي القيمة الافتراضية في الإعلانات العادية. يجوز أن تكون الأهلية أو القطاعات فارغة إذا الإعلان لا يوضحها.
 
 قواعد الاستخراج والصياغة الصارمة:
 1. الفصل التام: إذا احتوت الصورة على أكثر من عملية مؤهلة (سواء في قائمة مرقمة أو جدول)، استخرج كل عملية كعنصر منفصل. انسخ نوع العملية المثبت في الإعلان في العنوان وحدد opportunity_type بقيمة tender أو practice.
@@ -86,8 +86,12 @@ OPPORTUNITY_SCHEMA["properties"]["opportunity_type"] = {
 OPPORTUNITY_SCHEMA["properties"][DESCRIPTION_FIELDS_KEY] = DESCRIPTION_FIELDS_SCHEMA
 OPPORTUNITY_SCHEMA["properties"][SECTOR_EVIDENCE_KEY] = SECTOR_EVIDENCE_SCHEMA
 OPPORTUNITY_SCHEMA["properties"][APPLICANT_EVIDENCE_KEY] = APPLICANT_EVIDENCE_SCHEMA
+OPPORTUNITY_SCHEMA["properties"]["original_publication_date"] = {
+    "type": "string",
+    "description": "Explicit publication date of the original notice referenced by this update, YYYY-MM-DD; otherwise empty.",
+}
 OPPORTUNITY_SCHEMA["required"].extend((
-    "opportunity_type", DESCRIPTION_FIELDS_KEY, SECTOR_EVIDENCE_KEY, APPLICANT_EVIDENCE_KEY,
+    "opportunity_type", DESCRIPTION_FIELDS_KEY, SECTOR_EVIDENCE_KEY, APPLICANT_EVIDENCE_KEY, "original_publication_date",
 ))
 
 EXTRACTION_SCHEMA = {
@@ -417,6 +421,8 @@ def prepare_opportunity(operation, entity, shared_description_fields, index):
         "cell_text": f"{index}. {title}:\n{description}" if description else f"{index}. {title}",
         "import_row": row,
         "amendment": amendment,
+        "original_publication_date": operation.get("original_publication_date", "") if amendment else "",
+        "amendment_language_stated": amendment and bool(str(operation.get("Application Language") or "").strip()),
         "import_ready": applicant_supported and sector_supported,
     }
 
