@@ -537,31 +537,23 @@ function applyEvent(event) {
   if (!jsonPreview.hidden) jsonText.value = formatReport();
 }
 
-function updateAmendmentExport(onClick = false) {
+function updateAmendmentExport() {
   const count = report?.summary.amendments ?? 0;
   const differentDate = scanBy.value === "date" && report?.publication_date !== publicationDate.value;
-  const structured = report?.mode === "structured";
-  const incomplete = ["completed_with_errors", "stopped", "interrupted"].includes(report?.status);
-  amendmentsStatus.hidden = !onClick && !(structured && (count || incomplete));
-  if (!report || differentDate || report.status === "listed") {
-    amendmentsStatus.textContent = "ابدئي فحص التاريخ المختار عشان تنزّلي التأجيلات والاستدراكات الخاصة بيه.";
-  } else if (!structured) {
-    amendmentsStatus.textContent = "اختاري الاستخراج المنظّم عشان تنزّلي التأجيلات والاستدراكات.";
-  } else if (count) {
-    amendmentsStatus.textContent = `عدد التأجيلات والاستدراكات المتاحة ${number.format(count)}.`
+  const matchesSelection = report?.mode === "structured" && !differentDate && report.status !== "listed";
+  const incomplete = matchesSelection && ["completed_with_errors", "stopped", "interrupted"].includes(report.status);
+  const available = matchesSelection && count > 0;
+  downloadAmendments.hidden = downloadAmendments.disabled = !available;
+  amendmentsStatus.hidden = !available && !incomplete;
+  if (available) {
+    amendmentsStatus.textContent = `عدد نتائج ملف التأجيلات والاستدراكات وإعادة الطرح ${number.format(count)}.`
       + (incomplete ? " الفحص فيه إعلانات لسه محتاجة مراجعة." : "");
   } else if (incomplete) {
-    amendmentsStatus.textContent = "الفحص مش كامل. راجعي الإعلانات اللي ما اتفحصتش قبل التأكد إن اليوم خالي من التأجيلات والاستدراكات.";
-  } else if (report.status === "completed") {
-    amendmentsStatus.textContent = report.notice_url || report.direct_url || report.upload_name
-      ? "لا يوجد استدراك أو تأجيل في الإعلان المحدد"
-      : report.publication_date
-        ? "لا يوجد استدراك أو تأجيل في اليوم المحدد"
-        : "لا يوجد استدراك أو تأجيل في الصفحات المحددة";
+    amendmentsStatus.textContent = "الفحص مش كامل. راجعي الإعلانات اللي ما اتفحصتش قبل التأكد من نتيجة اليوم.";
   } else {
-    amendmentsStatus.textContent = "استني لحد ما الفحص يخلص عشان نتأكد من وجود تأجيلات أو استدراكات.";
+    amendmentsStatus.textContent = "";
   }
-  return structured && !differentDate && count > 0;
+  return available;
 }
 
 showKey.addEventListener("click", () => {
@@ -584,7 +576,7 @@ function resetResults(mode) {
   });
   successLabel.textContent = mode === "structured" ? "عمليات مستخرجة" : "نصوص مستخرجة";
   download.disabled = downloadExcel.disabled = viewJson.disabled = true;
-  amendmentsStatus.hidden = true;
+  updateAmendmentExport();
   exportReport.value = "";
   jsonPreview.hidden = true;
   archive.hidden = true;
@@ -820,7 +812,7 @@ function formatReport(amendmentsOnly = false) {
 
 exportForm.addEventListener("submit", (event) => {
   const amendmentsOnly = event.submitter === downloadAmendments;
-  const canDownload = amendmentsOnly ? updateAmendmentExport(true)
+  const canDownload = amendmentsOnly ? updateAmendmentExport()
     : !(event.submitter === downloadExcel ? downloadExcel : download).disabled;
   if (!canDownload) {
     event.preventDefault();
