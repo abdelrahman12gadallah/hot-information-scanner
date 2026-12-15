@@ -9,3 +9,5 @@ venv/
 .pytest_cache/
 hot-information-tenders-*.json
 opportunity-import-tender-*.json
+
+.scanner-venv/
